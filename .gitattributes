@@ -1,0 +1,8 @@
+* text=auto eol=lf
+*.bin binary
+*.xls binary
+*.png binary
+*.jpg binary
+dist/oilhedge_arm64 binary
+dist/oilhedge_c binary
+dist/oilhedge_c_simd binary

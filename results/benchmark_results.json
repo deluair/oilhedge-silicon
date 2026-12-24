@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "hardware": {
+    "cpu": "Apple M5 Max",
+    "arch": "arm64",
+    "os": "macOS 27.3.1"
+  },
+  "workload": {
+    "cross_hedge_obs": 5582,
+    "n_assets": 5,
+    "horizons": [
+      1,
+      5,
+      21
+    ],
+    "n_boot": 2000,
+    "block_len": 21,
+    "ss_obs": 5856,
+    "ss_grid_points": 2048,
+    "ss_nelder_mead_starts": 8,
+    "ss_nelder_mead_max_iters": 150,
+    "total_output_doubles": 42234
+  },
+  "binaries": {
+    "oilhedge_c": {
+      "binary": "dist/oilhedge_c",
+      "flags": "-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize",
+      "size_bytes": 50744,
+      "sha256": "eb21f874d031aa92122201dcce2071ea36b49f7b0cc546e58411d968e058f7b0",
+      "n_trials": 7,
+      "cntfrq_hz": 1000000000,
+      "compute_ms_trials": [
+        353.894,
+        353.832,
+        353.926,
+        353.744,
+        353.746,
+        354.657,
+        353.684
+      ],
+      "compute_ms_median": 353.832426,
+      "compute_ms_min": 353.684147,
+      "compute_ms_p95": 354.43767429999997,
+      "wall_ms_median": 357.17058298178017,
+      "wall_ms_min": 356.8625829939265
+    },
+    "oilhedge_c_simd": {
+      "binary": "dist/oilhedge_c_simd",
+      "flags": "-O3 -mcpu=native -DUSE_NEON (<arm_neon.h>)",
+      "size_bytes": 50864,
+      "sha256": "dbe5e5d80aaae67dd911b379733933e2a7479c53c2dd63aaef1eedf513743996",
+      "n_trials": 7,
+      "cntfrq_hz": 1000000000,
+      "compute_ms_trials": [
+        164.384,
+        164.575,
+        164.547,
+        164.568,
+        164.555,
+        164.488,
+        164.453
+      ],
+      "compute_ms_median": 164.547156,
+      "compute_ms_min": 164.384218,
+      "compute_ms_p95": 164.5727947,
+      "wall_ms_median": 167.4082499812357,
+      "wall_ms_min": 167.0968329999596
+    },
+    "oilhedge_arm64": {
+      "binary": "dist/oilhedge_arm64",
+      "flags": "Raw Apple Silicon ARM64+NEON Mach-O (zero libc/libm)",
+      "size_bytes": 33104,
+      "sha256": "b6e9536d08ffdcb775e93fd80f9d9e2038656bc5eb2b2342183ba5b9bd644f7a",
+      "n_trials": 7,
+      "cntfrq_hz": 24000000,
+      "compute_ms_trials": [
+        138.652,
+        138.138,
+        138.888,
+        138.008,
+        140.254,
+        138.065,
+        138.326
+      ],
+      "compute_ms_median": 138.32554166666665,
+      "compute_ms_min": 138.00841666666665,
+      "compute_ms_p95": 139.8441,
+      "wall_ms_median": 141.34754199767485,
+      "wall_ms_min": 140.69374999962747
+    }
+  },
+  "component_breakdown_ms": {
+    "oilhedge_c": {
+      "block_bootstrap_ms": 142.71,
+      "ss_grid_2048_ms": 107.88,
+      "ss_nelder_mead_and_ch_ms": 103.31
+    },
+    "oilhedge_c_simd": {
+      "block_bootstrap_ms": 42.69,
+      "ss_grid_2048_ms": 33.59,
+      "ss_nelder_mead_and_ch_ms": 88.48
+    },
+    "oilhedge_arm64": {
+      "block_bootstrap_ms": 37.92,
+      "ss_grid_2048_ms": 28.63,
+      "ss_nelder_mead_and_ch_ms": 72.65
+    }
+  },
+  "python_numpy_baseline": {
+    "measured_boot_sub_ms": 5.981416994472966,
+    "measured_ss_4evals_ms": 245.51983299897984,
+    "estimated_full_boot_ms": 897.2125491709448,
+    "estimated_full_ss_ms": 228824.4843550492,
+    "estimated_full_total_ms": 229721.69690422015,
+    "note": "Extrapolated from real measured Python/NumPy sub-runs (200/30,000 bootstrap reps + 4/3,728 dense 4x4 Kalman evals) to avoid multi-minute Python wait."
+  },
+  "speedups": {
+    "arm64_vs_c_scalar": 2.558,
+    "arm64_vs_c_simd": 1.19,
+    "c_simd_vs_c_scalar": 2.15,
+    "arm64_vs_python_numpy_est": 1660.7
+  },
+  "parity": {
+    "max_abs_diff_arm64_vs_c_simd": 5.617039278149605e-09,
+    "max_abs_diff_arm64_vs_c_scalar": 5.580659490078688e-09
+  }
+}

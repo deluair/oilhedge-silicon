@@ -1,0 +1,92 @@
+{
+  "schema_version": 1,
+  "reference": "mpmath (60 decimal digits)",
+  "domain_ln": "[5e-324, 1.7976931348623157e+308]",
+  "domain_exp": "[-745.13, +709.7827]",
+  "binaries": {
+    "oilhedge_arm64": {
+      "n_samples": 2048,
+      "ln_max_ulp": 1.0519858971258838,
+      "ln_mean_ulp": 0.0061980480215997405,
+      "ln_subnormal_5e_324": {
+        "input": 5e-324,
+        "output": -744.4400719213812,
+        "ulp": 0.3890023180825822
+      },
+      "ln_dbl_max": {
+        "input": 1.7976931348623157e+308,
+        "output": 709.782712893384,
+        "ulp": 0.20790460483385861
+      },
+      "exp_max_ulp_full_range": 1.7913235123153974,
+      "exp_max_ulp_normal_range": 1.7913235123153974,
+      "exp_mean_ulp": 0.4605448950835039,
+      "exp_subnormal_neg745_13": {
+        "input": -745.13,
+        "output": 5e-324,
+        "ulp": 0.4983878555929682
+      },
+      "exp_near_max_709_7827": {
+        "input": 709.7827,
+        "output": 1.7976699566638014e+308,
+        "ulp": 0.36942597350364653
+      }
+    },
+    "oilhedge_c_simd": {
+      "n_samples": 2048,
+      "ln_max_ulp": 0.7047841013718736,
+      "ln_mean_ulp": 0.006203057686273772,
+      "ln_subnormal_5e_324": {
+        "input": 5e-324,
+        "output": -744.4400719213812,
+        "ulp": 0.3890023180825822
+      },
+      "ln_dbl_max": {
+        "input": 1.7976931348623157e+308,
+        "output": 709.782712893384,
+        "ulp": 0.20790460483385861
+      },
+      "exp_max_ulp_full_range": 1.7913235123153974,
+      "exp_max_ulp_normal_range": 1.7913235123153974,
+      "exp_mean_ulp": 0.4605448950835039,
+      "exp_subnormal_neg745_13": {
+        "input": -745.13,
+        "output": 5e-324,
+        "ulp": 0.4983878555929682
+      },
+      "exp_near_max_709_7827": {
+        "input": 709.7827,
+        "output": 1.7976699566638014e+308,
+        "ulp": 0.36942597350364653
+      }
+    },
+    "oilhedge_c": {
+      "n_samples": 2048,
+      "ln_max_ulp": 0.7047841013718736,
+      "ln_mean_ulp": 0.006203057686273772,
+      "ln_subnormal_5e_324": {
+        "input": 5e-324,
+        "output": -744.4400719213812,
+        "ulp": 0.3890023180825822
+      },
+      "ln_dbl_max": {
+        "input": 1.7976931348623157e+308,
+        "output": 709.782712893384,
+        "ulp": 0.20790460483385861
+      },
+      "exp_max_ulp_full_range": 1.7913235123153974,
+      "exp_max_ulp_normal_range": 1.7913235123153974,
+      "exp_mean_ulp": 0.4605448950835039,
+      "exp_subnormal_neg745_13": {
+        "input": -745.13,
+        "output": 5e-324,
+        "ulp": 0.4983878555929682
+      },
+      "exp_near_max_709_7827": {
+        "input": 709.7827,
+        "output": 1.7976699566638014e+308,
+        "ulp": 0.36942597350364653
+      }
+    }
+  }
+}
