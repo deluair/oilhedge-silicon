@@ -2,13 +2,15 @@
  * oilhedge_ref.c — Fair scalar (-fno-tree-vectorize) and NEON-SIMD (-DUSE_NEON)
  * C reference implementation for deluair/oilhedge-silicon.
  *
- * Implements identical binary I/O protocol, TOCTOU-free aliasing guard,
- * private MAP_PRIVATE|MAP_ANON input copy, IEEE-754 0x7FF input & post-compute
- * output finiteness guards, exact exit codes, CNTVCT_EL0/CNTFRQ_EL0 timing,
- * multi-horizon cross-hedging (OLS, ECM, Rolling-252d, DCC-EWMA, Historical &
- * Cornish-Fisher VaR/ES, B=2,000 circular block bootstrap), and Schwartz-Smith
- * (2000) two-factor Kalman filter profile-likelihood grid + multi-start
- * Nelder-Mead MLE.
+ * Implements identical binary I/O protocol, O_NONBLOCK + S_ISREG non-regular/FIFO
+ * guard, TOCTOU-free aliasing guard, private MAP_PRIVATE|MAP_ANON input copy,
+ * canonical exit-code ordering (20 -> 21 -> 22 -> 23 -> 30), IEEE-754 0x7FF input
+ * & post-compute output finiteness guards, CNTVCT_EL0/CNTFRQ_EL0 timing, strict
+ * zero-look-ahead multi-horizon cross-hedging (OLS, ECM, Rolling-252d, RiskMetrics
+ * EWMA, Historical & Cornish-Fisher VaR/ES, B=2,000 4-chain circular block bootstrap
+ * with umulh Barrett remainder), optional segment-ID gap filtering (flags == 1),
+ * and Schwartz-Smith (2000) two-factor Kalman filter profile-likelihood grid +
+ * multi-start adaptive-restart Nelder-Mead MLE.
  */
 
 #include <errno.h>
@@ -44,11 +46,12 @@ enum {
     EXIT_NONFINITE_OUT = 30
 };
 
-#define IN_MAGIC   0x484C494Fu /* "OILH" */
-#define OUT_MAGIC  0x524C494Fu /* "OILR" */
-#define VERSION_1  1u
-#define MODE_COMP  1u
-#define MODE_PROBE 2u
+#define IN_MAGIC      0x484C494Fu /* "OILH" */
+#define OUT_MAGIC     0x524C494Fu /* "OILR" */
+#define VERSION_1     1u
+#define MODE_COMP     1u
+#define MODE_PROBE    2u
+#define FLAG_SEG_IDS  1u
 #define MAX_FILE_BYTES (64ULL * 1024ULL * 1024ULL)
 
 #define CH_REC_DOUBLES 36
@@ -108,7 +111,8 @@ static inline int is_finite_f64(double x) {
 
 /* ------------------------------------------------------------------------
  * Subnormal-safe branchless _ln_f64 / _ln_2d and split-k _exp_f64 / _exp_2d
- * Matches exact minimax coefficients used in dist/oilhedge_arm64.
+ * Exact same 8-term minimax ln and degree-13 exp coefficients used in
+ * BOTH Mode 2 probe and Schwartz-Smith Kalman filter across all 3 binaries.
  * ------------------------------------------------------------------------ */
 static inline double ln_scalar(double x) {
     uint64_t u;
@@ -199,6 +203,29 @@ static inline float64x2_t ln_2d_neon(float64x2_t x) {
     return vfmaq_f64(vaddq_f64(two_t, lo), kf, vdupq_n_f64(0.69314718055992954524));
 }
 
+/* Identical 8-term minimax ln for normal inputs >= 1.0 (Woodbury delta >= 1.0) */
+static inline float64x2_t ln_2d_neon_normal(float64x2_t x) {
+    uint64x2_t u1 = vreinterpretq_u64_f64(x);
+    int64x2_t diff = vreinterpretq_s64_u64(vsubq_u64(u1, vdupq_n_u64(0x3FE6A09E667F3BCDULL)));
+    int64x2_t k = vshrq_n_s64(diff, 52);
+    uint64x2_t m_bits = vsubq_u64(u1, vshlq_n_u64(vreinterpretq_u64_s64(k), 52));
+    float64x2_t m = vreinterpretq_f64_u64(m_bits);
+    float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t t = vdivq_f64(vsubq_f64(m, one), vaddq_f64(m, one));
+    float64x2_t t2 = vmulq_f64(t, t);
+    float64x2_t t4 = vmulq_f64(t2, t2);
+    float64x2_t t8 = vmulq_f64(t4, t4);
+    float64x2_t p01 = vfmaq_f64(vdupq_n_f64(3.33333333333333315e-01), t2, vdupq_n_f64(2.00000000000004396e-01));
+    float64x2_t p23 = vfmaq_f64(vdupq_n_f64(1.42857142854005609e-01), t2, vdupq_n_f64(1.11111111961110801e-01));
+    float64x2_t p45 = vfmaq_f64(vdupq_n_f64(9.09089779538095333e-02), t2, vdupq_n_f64(7.69312108217418272e-02));
+    float64x2_t p67 = vfmaq_f64(vdupq_n_f64(6.63435614466663104e-02), t2, vdupq_n_f64(6.54360851578949521e-02));
+    float64x2_t poly = vfmaq_f64(vfmaq_f64(p01, t4, p23), t8, vfmaq_f64(p45, t4, p67));
+    float64x2_t kf = vcvtq_f64_s64(k);
+    float64x2_t two_t = vaddq_f64(t, t);
+    float64x2_t lo = vfmaq_f64(vmulq_f64(two_t, vmulq_f64(t2, poly)), kf, vdupq_n_f64(1.5764446260080723474e-14));
+    return vfmaq_f64(vaddq_f64(two_t, lo), kf, vdupq_n_f64(0.69314718055992954524));
+}
+
 static inline float64x2_t exp_2d_neon(float64x2_t x) {
     float64x2_t kf = vrndnq_f64(vmulq_f64(x, vdupq_n_f64(1.44269504088896338700)));
     float64x2_t r = vfmsq_f64(vfmsq_f64(x, kf, vdupq_n_f64(0.69314718036912381649)),
@@ -234,6 +261,15 @@ static inline uint64_t xorshift64star(uint64_t *state) {
     x ^= x >> 27;
     *state = x;
     return x * 0x2545F4914F6CDD1DULL;
+}
+
+/* Branchless umulh Barrett remainder (bit-exact r % d, matched with ARM64) */
+static inline uint32_t barrett_rem_u64(uint64_t r, uint64_t d, uint64_t q0) {
+    uint64_t q = (uint64_t)(((__uint128_t)r * (__uint128_t)q0) >> 64);
+    uint64_t rem = r - q * d;
+    if (rem >= d) rem -= d;
+    if (rem >= d) rem -= d;
+    return (uint32_t)rem;
 }
 
 /* In-place heapsort (zero libc qsort, O(n log n) worst-case) */
@@ -324,6 +360,8 @@ static void compute_risk_metrics(const double *r, uint32_t n, double *scratch,
 
 /* ------------------------------------------------------------------------
  * Block Bootstrap Core (B replications, circular wrap, block_len L)
+ * Fairly matched with ARM64: 4 independent NEON accumulator chains +
+ * 2-block pairing for L == 21 in USE_NEON builds.
  * ------------------------------------------------------------------------ */
 static void run_block_bootstrap(const double *ds_wrap, const double *df_wrap,
                                 uint32_t n_ret, uint32_t n_boot, uint32_t block_len,
@@ -335,43 +373,116 @@ static void run_block_bootstrap(const double *ds_wrap, const double *df_wrap,
     for (uint32_t b = 0; b < n_boot; ++b) {
         const uint32_t *bs = starts + (size_t)b * n_blocks;
 #ifdef USE_NEON
-        float64x2_t vs0 = vdupq_n_f64(0.0), vf0 = vdupq_n_f64(0.0);
-        float64x2_t vss0 = vdupq_n_f64(0.0), vff0 = vdupq_n_f64(0.0), vsf0 = vdupq_n_f64(0.0);
-        float64x2_t vs1 = vdupq_n_f64(0.0), vf1 = vdupq_n_f64(0.0);
-        float64x2_t vss1 = vdupq_n_f64(0.0), vff1 = vdupq_n_f64(0.0), vsf1 = vdupq_n_f64(0.0);
-        double ss_rem = 0.0, ff_rem = 0.0, sf_rem = 0.0, s_rem = 0.0, f_rem = 0.0;
-        for (uint32_t k = 0; k < n_blocks; ++k) {
-            uint32_t st = bs[k];
-            const double *ps = ds_wrap + st;
-            const double *pf = df_wrap + st;
-            uint32_t j = 0;
-            for (; j + 4 <= block_len; j += 4) {
-                float64x2_t a0 = vld1q_f64(ps + j);
-                float64x2_t a1 = vld1q_f64(ps + j + 2);
-                float64x2_t b0 = vld1q_f64(pf + j);
-                float64x2_t b1 = vld1q_f64(pf + j + 2);
-                vs0  = vaddq_f64(vs0, a0);
-                vs1  = vaddq_f64(vs1, a1);
-                vf0  = vaddq_f64(vf0, b0);
-                vf1  = vaddq_f64(vf1, b1);
-                vss0 = vfmaq_f64(vss0, a0, a0);
-                vss1 = vfmaq_f64(vss1, a1, a1);
-                vff0 = vfmaq_f64(vff0, b0, b0);
-                vff1 = vfmaq_f64(vff1, b1, b1);
-                vsf0 = vfmaq_f64(vsf0, a0, b0);
-                vsf1 = vfmaq_f64(vsf1, a1, b1);
+        float64x2_t vs0 = vdupq_n_f64(0.0), vs1 = vdupq_n_f64(0.0);
+        float64x2_t vs2 = vdupq_n_f64(0.0), vs3 = vdupq_n_f64(0.0);
+        float64x2_t vf0 = vdupq_n_f64(0.0), vf1 = vdupq_n_f64(0.0);
+        float64x2_t vf2 = vdupq_n_f64(0.0), vf3 = vdupq_n_f64(0.0);
+        float64x2_t vss0 = vdupq_n_f64(0.0), vss1 = vdupq_n_f64(0.0);
+        float64x2_t vss2 = vdupq_n_f64(0.0), vss3 = vdupq_n_f64(0.0);
+        float64x2_t vff0 = vdupq_n_f64(0.0), vff1 = vdupq_n_f64(0.0);
+        float64x2_t vff2 = vdupq_n_f64(0.0), vff3 = vdupq_n_f64(0.0);
+        float64x2_t vsf0 = vdupq_n_f64(0.0), vsf1 = vdupq_n_f64(0.0);
+        float64x2_t vsf2 = vdupq_n_f64(0.0), vsf3 = vdupq_n_f64(0.0);
+
+        if (block_len == 21u) {
+            uint32_t k = 0;
+            for (; k + 1u < n_blocks; k += 2u) {
+                const double *ps0 = ds_wrap + bs[k];
+                const double *pf0 = df_wrap + bs[k];
+                const double *ps1 = ds_wrap + bs[k + 1u];
+                const double *pf1 = df_wrap + bs[k + 1u];
+
+                #define ACC_STEP_A(p_s, p_f, off) do { \
+                    float64x2_t a0 = vld1q_f64((p_s) + (off)); \
+                    float64x2_t a1 = vld1q_f64((p_s) + (off) + 2); \
+                    float64x2_t b0 = vld1q_f64((p_f) + (off)); \
+                    float64x2_t b1 = vld1q_f64((p_f) + (off) + 2); \
+                    vs0 = vaddq_f64(vs0, a0); vs1 = vaddq_f64(vs1, a1); \
+                    vf0 = vaddq_f64(vf0, b0); vf1 = vaddq_f64(vf1, b1); \
+                    vss0 = vfmaq_f64(vss0, a0, a0); vss1 = vfmaq_f64(vss1, a1, a1); \
+                    vff0 = vfmaq_f64(vff0, b0, b0); vff1 = vfmaq_f64(vff1, b1, b1); \
+                    vsf0 = vfmaq_f64(vsf0, a0, b0); vsf1 = vfmaq_f64(vsf1, a1, b1); \
+                } while (0)
+                #define ACC_STEP_B(p_s, p_f, off) do { \
+                    float64x2_t a0 = vld1q_f64((p_s) + (off)); \
+                    float64x2_t a1 = vld1q_f64((p_s) + (off) + 2); \
+                    float64x2_t b0 = vld1q_f64((p_f) + (off)); \
+                    float64x2_t b1 = vld1q_f64((p_f) + (off) + 2); \
+                    vs2 = vaddq_f64(vs2, a0); vs3 = vaddq_f64(vs3, a1); \
+                    vf2 = vaddq_f64(vf2, b0); vf3 = vaddq_f64(vf3, b1); \
+                    vss2 = vfmaq_f64(vss2, a0, a0); vss3 = vfmaq_f64(vss3, a1, a1); \
+                    vff2 = vfmaq_f64(vff2, b0, b0); vff3 = vfmaq_f64(vff3, b1, b1); \
+                    vsf2 = vfmaq_f64(vsf2, a0, b0); vsf3 = vfmaq_f64(vsf3, a1, b1); \
+                } while (0)
+
+                ACC_STEP_A(ps0, pf0, 0);
+                ACC_STEP_B(ps0, pf0, 4);
+                ACC_STEP_A(ps0, pf0, 8);
+                ACC_STEP_B(ps0, pf0, 12);
+                ACC_STEP_A(ps0, pf0, 16);
+
+                ACC_STEP_B(ps1, pf1, 0);
+                ACC_STEP_A(ps1, pf1, 4);
+                ACC_STEP_B(ps1, pf1, 8);
+                ACC_STEP_A(ps1, pf1, 12);
+                ACC_STEP_B(ps1, pf1, 16);
+
+                float64x2_t s20 = vcombine_f64(vld1_f64(ps0 + 20), vld1_f64(ps1 + 20));
+                float64x2_t f20 = vcombine_f64(vld1_f64(pf0 + 20), vld1_f64(pf1 + 20));
+                vs2 = vaddq_f64(vs2, s20); vf2 = vaddq_f64(vf2, f20);
+                vss2 = vfmaq_f64(vss2, s20, s20);
+                vff2 = vfmaq_f64(vff2, f20, f20);
+                vsf2 = vfmaq_f64(vsf2, s20, f20);
             }
-            for (; j < block_len; ++j) {
-                double a = ps[j], c = pf[j];
-                s_rem += a; f_rem += c;
-                ss_rem += a * a; ff_rem += c * c; sf_rem += a * c;
+            if (k < n_blocks) {
+                const double *ps0 = ds_wrap + bs[k];
+                const double *pf0 = df_wrap + bs[k];
+                ACC_STEP_A(ps0, pf0, 0);
+                ACC_STEP_B(ps0, pf0, 4);
+                ACC_STEP_A(ps0, pf0, 8);
+                ACC_STEP_B(ps0, pf0, 12);
+                ACC_STEP_A(ps0, pf0, 16);
+                float64x2_t s20 = vsetq_lane_f64(ps0[20], vdupq_n_f64(0.0), 0);
+                float64x2_t f20 = vsetq_lane_f64(pf0[20], vdupq_n_f64(0.0), 0);
+                vs2 = vaddq_f64(vs2, s20); vf2 = vaddq_f64(vf2, f20);
+                vss2 = vfmaq_f64(vss2, s20, s20);
+                vff2 = vfmaq_f64(vff2, f20, f20);
+                vsf2 = vfmaq_f64(vsf2, s20, f20);
+            }
+            #undef ACC_STEP_A
+            #undef ACC_STEP_B
+        } else {
+            for (uint32_t k = 0; k < n_blocks; ++k) {
+                uint32_t st = bs[k];
+                const double *ps = ds_wrap + st;
+                const double *pf = df_wrap + st;
+                uint32_t j = 0;
+                for (; j + 4u <= block_len; j += 4u) {
+                    float64x2_t a0 = vld1q_f64(ps + j);
+                    float64x2_t a1 = vld1q_f64(ps + j + 2);
+                    float64x2_t b0 = vld1q_f64(pf + j);
+                    float64x2_t b1 = vld1q_f64(pf + j + 2);
+                    vs0 = vaddq_f64(vs0, a0); vs1 = vaddq_f64(vs1, a1);
+                    vf0 = vaddq_f64(vf0, b0); vf1 = vaddq_f64(vf1, b1);
+                    vss0 = vfmaq_f64(vss0, a0, a0); vss1 = vfmaq_f64(vss1, a1, a1);
+                    vff0 = vfmaq_f64(vff0, b0, b0); vff1 = vfmaq_f64(vff1, b1, b1);
+                    vsf0 = vfmaq_f64(vsf0, a0, b0); vsf1 = vfmaq_f64(vsf1, a1, b1);
+                }
+                for (; j < block_len; ++j) {
+                    float64x2_t a0 = vsetq_lane_f64(ps[j], vdupq_n_f64(0.0), 0);
+                    float64x2_t b0 = vsetq_lane_f64(pf[j], vdupq_n_f64(0.0), 0);
+                    vs2 = vaddq_f64(vs2, a0); vf2 = vaddq_f64(vf2, b0);
+                    vss2 = vfmaq_f64(vss2, a0, a0);
+                    vff2 = vfmaq_f64(vff2, b0, b0);
+                    vsf2 = vfmaq_f64(vsf2, a0, b0);
+                }
             }
         }
-        double sum_s  = vaddvq_f64(vaddq_f64(vs0, vs1))   + s_rem;
-        double sum_f  = vaddvq_f64(vaddq_f64(vf0, vf1))   + f_rem;
-        double sum_ss = vaddvq_f64(vaddq_f64(vss0, vss1)) + ss_rem;
-        double sum_ff = vaddvq_f64(vaddq_f64(vff0, vff1)) + ff_rem;
-        double sum_sf = vaddvq_f64(vaddq_f64(vsf0, vsf1)) + sf_rem;
+        double sum_s  = vaddvq_f64(vaddq_f64(vaddq_f64(vs0, vs1), vaddq_f64(vs2, vs3)));
+        double sum_f  = vaddvq_f64(vaddq_f64(vaddq_f64(vf0, vf1), vaddq_f64(vf2, vf3)));
+        double sum_ss = vaddvq_f64(vaddq_f64(vaddq_f64(vss0, vss1), vaddq_f64(vss2, vss3)));
+        double sum_ff = vaddvq_f64(vaddq_f64(vaddq_f64(vff0, vff1), vaddq_f64(vff2, vff3)));
+        double sum_sf = vaddvq_f64(vaddq_f64(vaddq_f64(vsf0, vsf1), vaddq_f64(vsf2, vsf3)));
 #else
         double sum_s = 0.0, sum_f = 0.0, sum_ss = 0.0, sum_ff = 0.0, sum_sf = 0.0;
         for (uint32_t k = 0; k < n_blocks; ++k) {
@@ -447,7 +558,6 @@ static double ss_kalman_ll_scalar(const double *y_mat, uint32_t T,
     double se_usd[4] = {0, 0, 0, 0};
 
     for (uint32_t t = 0; t < T; ++t) {
-        /* Predict */
         double cp = g1 * chi;
         double xp = xi + mu_dt;
         double q11 = g1_2 * p11 + w11;
@@ -573,10 +683,9 @@ static void ss_kalman_ll_4pt_neon(const double *y_mat, uint32_t T,
     float64x2_t p11A = vdupq_n_f64(0.25), p11B = vdupq_n_f64(0.25);
     float64x2_t p12A = vdupq_n_f64(0.0),  p12B = vdupq_n_f64(0.0);
     float64x2_t p22A = vdupq_n_f64(1.0),  p22B = vdupq_n_f64(1.0);
-    float64x2_t llA  = vdupq_n_f64(0.0),  llB  = vdupq_n_f64(0.0);
+    float64x2_t accA = vdupq_n_f64(0.0),  accB = vdupq_n_f64(0.0);
     float64x2_t one  = vdupq_n_f64(1.0);
     float64x2_t two  = vdupq_n_f64(2.0);
-    float64x2_t nhalf = vdupq_n_f64(-0.5);
 
     for (uint32_t t = 0; t < T; ++t) {
         const double *yt = y_mat + (size_t)t * 4;
@@ -615,7 +724,7 @@ static void ss_kalman_ll_4pt_neon(const double *y_mat, uint32_t T,
         xiA  = vaddq_f64(xpA, dxA);
 
         float64x2_t quadA = vfmsq_f64(vfmsq_f64(vmulq_f64(tauA, vvA), u1A, dcA), u2A, dxA);
-        llA = vfmaq_f64(llA, nhalf, vaddq_f64(c0A, vaddq_f64(ln_2d_neon(delA), quadA)));
+        accA = vaddq_f64(accA, vaddq_f64(ln_2d_neon_normal(delA), quadA));
 
         /* Group B */
         float64x2_t cpB = vmulq_f64(g1B, chiB);
@@ -647,8 +756,12 @@ static void ss_kalman_ll_4pt_neon(const double *y_mat, uint32_t T,
         xiB  = vaddq_f64(xpB, dxB);
 
         float64x2_t quadB = vfmsq_f64(vfmsq_f64(vmulq_f64(tauB, vvB), u1B, dcB), u2B, dxB);
-        llB = vfmaq_f64(llB, nhalf, vaddq_f64(c0B, vaddq_f64(ln_2d_neon(delB), quadB)));
+        accB = vaddq_f64(accB, vaddq_f64(ln_2d_neon_normal(delB), quadB));
     }
+    float64x2_t vT = vdupq_n_f64((double)T);
+    float64x2_t nhalf = vdupq_n_f64(-0.5);
+    float64x2_t llA = vmulq_f64(nhalf, vfmaq_f64(accA, vT, c0A));
+    float64x2_t llB = vmulq_f64(nhalf, vfmaq_f64(accB, vT, c0B));
     vst1q_f64(ll_out, llA);
     vst1q_f64(ll_out + 2, llB);
 }
@@ -682,9 +795,12 @@ static void theta_to_u(const double *th, double *u) {
     u[7] = ln_scalar(th[7]);
 }
 
-/* Nelder-Mead maximization of exact Kalman log-likelihood (8 parameters) */
+/* Nelder-Mead maximization of exact Kalman log-likelihood (8 parameters)
+ * Includes both function-spread AND simplex L-inf diameter convergence checks
+ * and batched 4-point NEON initial simplex evaluation (matched with ARM64). */
 static double nelder_mead_ss(const double *y_mat, uint32_t T, const double *mats,
-                             const double *th_init, double *th_best, int max_iters) {
+                             const double *th_init, double *th_best,
+                             int max_iters, double step_scale) {
     const int D = 8;
     const int NV = 9;
     double simp[9][8];
@@ -696,13 +812,29 @@ static double nelder_mead_ss(const double *y_mat, uint32_t T, const double *mats
     for (int j = 0; j < D; ++j) simp[0][j] = u0[j];
     for (int i = 1; i < NV; ++i) {
         for (int j = 0; j < D; ++j) simp[i][j] = u0[j];
-        simp[i][i - 1] += step[i - 1];
+        simp[i][i - 1] += step[i - 1] * step_scale;
     }
+#ifdef USE_NEON
+    {
+        double th4[32], ll4[4];
+        for (int batch = 0; batch < 3; ++batch) {
+            int bstart = batch * 4;
+            int cnt = (bstart + 4 <= NV) ? 4 : (NV - bstart);
+            for (int k = 0; k < 4; ++k) {
+                int idx = bstart + (k < cnt ? k : 0);
+                u_to_theta(simp[idx], th4 + k * 8);
+            }
+            ss_kalman_ll_4pt_neon(y_mat, T, mats, th4, ll4);
+            for (int k = 0; k < cnt; ++k) fval[bstart + k] = ll4[k];
+        }
+    }
+#else
     for (int i = 0; i < NV; ++i) {
         double th[8];
         u_to_theta(simp[i], th);
         fval[i] = ss_kalman_ll_scalar(y_mat, T, mats, th, NULL, NULL, NULL, NULL, NULL);
     }
+#endif
 
     for (int iter = 0; iter < max_iters; ++iter) {
         /* Sort indices descending by fval (maximizing log-likelihood) */
@@ -715,7 +847,16 @@ static double nelder_mead_ss(const double *y_mat, uint32_t T, const double *mats
             }
         }
         int best = ord[0], sec_worst = ord[NV - 2], worst = ord[NV - 1];
-        if (fval[best] - fval[worst] < 1e-7) break;
+        double f_spread = fval[best] - fval[worst];
+        double u_diam = 0.0;
+        for (int i = 1; i < NV; ++i) {
+            int idx = ord[i];
+            for (int j = 0; j < D; ++j) {
+                double diff = fabs(simp[idx][j] - simp[best][j]);
+                if (diff > u_diam) u_diam = diff;
+            }
+        }
+        if (f_spread < 1e-8 && u_diam < 1e-5) break;
 
         double cen[8] = {0};
         for (int i = 0; i < NV - 1; ++i) {
@@ -834,11 +975,19 @@ static int write_all(int fd, const void *buf, size_t n) {
     return 0;
 }
 
+/* Touch one word per 4KB page (symmetrically matched with ARM64) */
+static void pretouch_pages(uint8_t *buf, size_t map_sz) {
+    volatile uint64_t *p = (volatile uint64_t *)buf;
+    for (size_t off = 0; off < map_sz; off += 4096u) {
+        p[off >> 3] = 0ULL;
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc != 3) return EXIT_BAD_ARGC;
 
-    /* 1. Open input, fstat64, validate regular file & size */
-    int in_fd = open(argv[1], O_RDONLY);
+    /* 1. Open input with O_NONBLOCK (so FIFOs never hang), fstat64, validate regular file & size */
+    int in_fd = open(argv[1], O_RDONLY | O_NONBLOCK);
     if (in_fd < 0) return EXIT_OPEN_IN;
 
     struct stat st_in;
@@ -850,8 +999,8 @@ int main(int argc, char **argv) {
     }
     size_t in_size = (size_t)st_in.st_size;
 
-    /* 2. TOCTOU-free output aliasing guard: open WITHOUT O_TRUNC, fstat, compare dev+ino */
-    int out_fd = open(argv[2], O_WRONLY | O_CREAT, 0644);
+    /* 2. TOCTOU-free output aliasing guard: open WITHOUT O_TRUNC (and O_NONBLOCK), fstat, compare dev+ino */
+    int out_fd = open(argv[2], O_WRONLY | O_CREAT | O_NONBLOCK, 0644);
     if (out_fd < 0) { close(in_fd); return EXIT_OPEN_OUT; }
 
     struct stat st_out;
@@ -887,15 +1036,17 @@ int main(int argc, char **argv) {
     }
     close(in_fd);
 
-    /* 4. Header & dimension validation on private buffer */
+    /* 4. Canonical Header & Dimension Validation (strict order: 20 -> 21 -> 22 -> 23) */
     InHeader hdr;
     memcpy(&hdr, in_buf, sizeof(InHeader));
-    if (hdr.magic != IN_MAGIC || hdr.version != VERSION_1 || hdr.flags != 0 ||
-        (hdr.mode != MODE_COMP && hdr.mode != MODE_PROBE)) {
+    if (hdr.magic != IN_MAGIC || hdr.version != VERSION_1) {
         munmap(in_buf, map_in_sz); close(out_fd); return EXIT_BAD_HEADER;
     }
-
     if (hdr.mode == MODE_PROBE) {
+        if (hdr.flags != 0u) {
+            munmap(in_buf, map_in_sz); close(out_fd); return EXIT_BAD_HEADER;
+        }
+        /* Dims & exact file size -> 21 */
         if (hdr.n_obs < 1 || hdr.n_obs > 65536 || hdr.n_assets != 0 || hdr.n_boot != 0 ||
             hdr.block_len != 0 || hdr.n_ss_obs != 0 || hdr.n_maturities != 0 ||
             hdr.n_grid != 0 || hdr.n_opt_starts != 0 || hdr.rng_seed != 0) {
@@ -905,24 +1056,36 @@ int main(int argc, char **argv) {
         if (in_size != exp_sz) {
             munmap(in_buf, map_in_sz); close(out_fd); return EXIT_BAD_DIMS;
         }
+        /* Finiteness sweep FIRST (offset 48 + all 2*n_obs doubles) -> 22 */
+        uint64_t u48;
+        memcpy(&u48, &hdr.ewma_lambda, 8);
+        if ((u48 & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) {
+            munmap(in_buf, map_in_sz); close(out_fd); return EXIT_NONFINITE_IN;
+        }
         const double *ln_in  = (const double *)(in_buf + sizeof(InHeader));
         const double *exp_in = ln_in + hdr.n_obs;
-        for (uint32_t i = 0; i < hdr.n_obs; ++i) {
-            if (!is_finite_f64(ln_in[i]) || !is_finite_f64(exp_in[i])) {
+        for (uint32_t i = 0; i < 2u * hdr.n_obs; ++i) {
+            if (!is_finite_f64(ln_in[i])) {
                 munmap(in_buf, map_in_sz); close(out_fd); return EXIT_NONFINITE_IN;
             }
+        }
+        /* Domain checks AFTER finiteness -> 23 */
+        if (u48 != 0ULL) {
+            munmap(in_buf, map_in_sz); close(out_fd); return EXIT_DOMAIN;
+        }
+        for (uint32_t i = 0; i < hdr.n_obs; ++i) {
             if (!(ln_in[i] > 0.0) || exp_in[i] < -745.1332191019412 || exp_in[i] > 709.782712893384) {
                 munmap(in_buf, map_in_sz); close(out_fd); return EXIT_DOMAIN;
             }
         }
+
         size_t out_payload = (size_t)hdr.n_obs * 16u;
         size_t out_total = sizeof(OutHeader) + out_payload;
         size_t map_out_sz = (out_total + 4095u) & ~4095u;
         uint8_t *out_buf = (uint8_t *)mmap(NULL, map_out_sz, PROT_READ | PROT_WRITE,
                                            MAP_PRIVATE | MAP_ANON, -1, 0);
         if (out_buf == MAP_FAILED) { munmap(in_buf, map_in_sz); close(out_fd); return EXIT_IO_WRITE; }
-        /* Pre-touch output buffer before timer */
-        memset(out_buf, 0, out_total);
+        pretouch_pages(out_buf, map_out_sz);
         double *ln_out  = (double *)(out_buf + sizeof(OutHeader));
         double *exp_out = ln_out + hdr.n_obs;
 
@@ -941,7 +1104,7 @@ int main(int argc, char **argv) {
         uint64_t t1 = read_cntvct();
 
         /* Post-compute output finiteness guard */
-        for (uint32_t k = 0; k < 2 * hdr.n_obs; ++k) {
+        for (uint32_t k = 0; k < 2u * hdr.n_obs; ++k) {
             if (!is_finite_f64(ln_out[k])) {
                 munmap(out_buf, map_out_sz); munmap(in_buf, map_in_sz); close(out_fd);
                 return EXIT_NONFINITE_OUT;
@@ -964,7 +1127,11 @@ int main(int argc, char **argv) {
         return EXIT_OK;
     }
 
-    /* MODE_COMP validation */
+    if (hdr.mode != MODE_COMP || (hdr.flags != 0u && hdr.flags != FLAG_SEG_IDS)) {
+        munmap(in_buf, map_in_sz); close(out_fd); return EXIT_BAD_HEADER;
+    }
+
+    /* MODE_COMP: 1) Dims & exact file size -> 21 */
     if (hdr.n_obs < 300 || hdr.n_obs > 16384 ||
         hdr.n_assets < 1 || hdr.n_assets > 8 ||
         hdr.n_boot < 16 || hdr.n_boot > 8192 || (hdr.n_boot & 7u) != 0 ||
@@ -975,20 +1142,20 @@ int main(int argc, char **argv) {
         hdr.n_opt_starts < 1 || hdr.n_opt_starts > 16 || hdr.n_opt_starts > hdr.n_grid) {
         munmap(in_buf, map_in_sz); close(out_fd); return EXIT_BAD_DIMS;
     }
-    if (!is_finite_f64(hdr.ewma_lambda)) {
-        munmap(in_buf, map_in_sz); close(out_fd); return EXIT_NONFINITE_IN;
-    }
-    if (!(hdr.ewma_lambda > 0.5 && hdr.ewma_lambda < 0.999) || hdr.rng_seed == 0) {
-        munmap(in_buf, map_in_sz); close(out_fd); return EXIT_DOMAIN;
-    }
 
+    size_t n_seg_d = (hdr.flags == FLAG_SEG_IDS) ? (size_t)hdr.n_obs : 0u;
     size_t n_in_doubles = (size_t)hdr.n_obs * (1u + hdr.n_assets) + 4u
-                        + (size_t)hdr.n_ss_obs * 4u + (size_t)hdr.n_grid * 8u;
+                        + (size_t)hdr.n_ss_obs * 4u + (size_t)hdr.n_grid * 8u
+                        + n_seg_d;
     size_t exp_in_sz = sizeof(InHeader) + n_in_doubles * 8u;
     if (in_size != exp_in_sz) {
         munmap(in_buf, map_in_sz); close(out_fd); return EXIT_BAD_DIMS;
     }
 
+    /* MODE_COMP: 2) Finiteness sweep (ewma_lambda + all payload doubles) -> 22 */
+    if (!is_finite_f64(hdr.ewma_lambda)) {
+        munmap(in_buf, map_in_sz); close(out_fd); return EXIT_NONFINITE_IN;
+    }
     const double *in_d = (const double *)(in_buf + sizeof(InHeader));
     for (size_t i = 0; i < n_in_doubles; ++i) {
         if (!is_finite_f64(in_d[i])) {
@@ -996,13 +1163,18 @@ int main(int argc, char **argv) {
         }
     }
 
+    /* MODE_COMP: 3) Domain checks -> 23 */
+    if (!(hdr.ewma_lambda > 0.5 && hdr.ewma_lambda < 0.999) || hdr.rng_seed == 0) {
+        munmap(in_buf, map_in_sz); close(out_fd); return EXIT_DOMAIN;
+    }
+
     const double *fut_p   = in_d;
     const double *spot_p  = fut_p + hdr.n_obs;
     const double *ss_mats = spot_p + (size_t)hdr.n_assets * hdr.n_obs;
     const double *ss_fut  = ss_mats + 4;
     const double *ss_grid = ss_fut + (size_t)hdr.n_ss_obs * 4;
+    const double *seg_ids = (hdr.flags == FLAG_SEG_IDS) ? (ss_grid + (size_t)hdr.n_grid * 8) : NULL;
 
-    /* Domain checks: all prices & maturities strictly > 0, grid params valid */
     size_t n_prices = (size_t)hdr.n_obs * (1u + hdr.n_assets) + 4u + (size_t)hdr.n_ss_obs * 4u;
     for (size_t i = 0; i < n_prices; ++i) {
         if (!(in_d[i] > 0.0)) {
@@ -1016,8 +1188,23 @@ int main(int argc, char **argv) {
             munmap(in_buf, map_in_sz); close(out_fd); return EXIT_DOMAIN;
         }
     }
+    if (seg_ids) {
+        for (uint32_t i = 1; i < hdr.n_obs; ++i) {
+            if (seg_ids[i] < seg_ids[i - 1]) {
+                munmap(in_buf, map_in_sz); close(out_fd); return EXIT_DOMAIN;
+            }
+        }
+        /* Verify enough valid non-gap returns exist at max horizon h=21 for W=252 + OOS */
+        uint32_t nv21 = 0;
+        for (uint32_t i = 0; i + 21u < hdr.n_obs; ++i) {
+            if (seg_ids[i + 21u] == seg_ids[i]) nv21++;
+        }
+        if (nv21 < 274u) {
+            munmap(in_buf, map_in_sz); close(out_fd); return EXIT_DOMAIN;
+        }
+    }
 
-    /* Output allocation + pre-touch */
+    /* Output allocation + symmetric page pre-touch */
     size_t n_ch_out   = (size_t)hdr.n_assets * 3u * CH_REC_DOUBLES;
     size_t n_ss_sum   = SS_SUM_DOUBLES;
     size_t n_ss_gll   = (size_t)hdr.n_grid;
@@ -1031,24 +1218,27 @@ int main(int argc, char **argv) {
     uint8_t *out_buf = (uint8_t *)mmap(NULL, map_out_sz, PROT_READ | PROT_WRITE,
                                        MAP_PRIVATE | MAP_ANON, -1, 0);
     if (out_buf == MAP_FAILED) { munmap(in_buf, map_in_sz); close(out_fd); return EXIT_IO_WRITE; }
-    memset(out_buf, 0, out_total);
+    pretouch_pages(out_buf, map_out_sz);
 
-    /* Scratch workspace allocation (outside timed region, matched with ARM64) */
-    uint32_t max_n = hdr.n_obs > hdr.n_ss_obs ? hdr.n_obs : hdr.n_ss_obs;
+    /* Exact scratch workspace allocation (fixes Astra C#3 overrun for large B, small N!) */
+    size_t sort_len   = hdr.n_obs > hdr.n_boot ? (size_t)hdr.n_obs : (size_t)hdr.n_boot;
     uint32_t max_blocks = (hdr.n_obs + hdr.block_len - 1u) / hdr.block_len;
-    size_t work_bytes = (size_t)hdr.n_obs * 10u * 8u /* log_f, log_s, ds, df, z, r_u, r_o, r_e, scratch, extra */
-                      + (size_t)(hdr.n_obs + 128u) * 2u * 8u /* ds_wrap, df_wrap */
-                      + (size_t)hdr.n_boot * 2u * 8u         /* boot_beta, boot_he */
-                      + (size_t)hdr.n_boot * max_blocks * 4u /* starts */
-                      + (size_t)hdr.n_ss_obs * 4u * 8u       /* y_mat */
-                      + (size_t)max_n * 8u + 4096u;
+    size_t work_doubles = (size_t)hdr.n_obs * 5u                 /* log_f, log_s, r_unh, r_ols, r_ewma */
+                        + (size_t)(hdr.n_obs + 128u) * 2u        /* ds_wrap, df_wrap */
+                        + sort_len                               /* sort_sc */
+                        + (size_t)hdr.n_boot * 2u                /* boot_b, boot_h */
+                        + (size_t)hdr.n_ss_obs * 4u;             /* y_mat */
+    size_t work_bytes = work_doubles * 8u
+                      + (size_t)hdr.n_obs * 8u                   /* orig_i (u64[n_obs]) */
+                      + (size_t)hdr.n_boot * (size_t)max_blocks * 4u /* b_starts */
+                      + 4096u;
     size_t map_work_sz = (work_bytes + 4095u) & ~4095u;
     uint8_t *work = (uint8_t *)mmap(NULL, map_work_sz, PROT_READ | PROT_WRITE,
                                     MAP_PRIVATE | MAP_ANON, -1, 0);
     if (work == MAP_FAILED) {
         munmap(out_buf, map_out_sz); munmap(in_buf, map_in_sz); close(out_fd); return EXIT_IO_WRITE;
     }
-    memset(work, 0, map_work_sz);
+    pretouch_pages(work, map_work_sz);
 
     /* Partition work pointers */
     double *wp = (double *)work;
@@ -1059,10 +1249,11 @@ int main(int argc, char **argv) {
     double *r_unh   = wp; wp += hdr.n_obs;
     double *r_ols   = wp; wp += hdr.n_obs;
     double *r_ewma  = wp; wp += hdr.n_obs;
-    double *sort_sc = wp; wp += (hdr.n_obs > hdr.n_boot ? hdr.n_obs : hdr.n_boot);
+    double *sort_sc = wp; wp += sort_len;
     double *boot_b  = wp; wp += hdr.n_boot;
     double *boot_h  = wp; wp += hdr.n_boot;
     double *y_mat   = wp; wp += (size_t)hdr.n_ss_obs * 4u;
+    uint64_t *orig_i = (uint64_t *)wp; wp += hdr.n_obs;
     uint32_t *b_starts = (uint32_t *)wp;
 
     double *ch_out    = (double *)(out_buf + sizeof(OutHeader));
@@ -1096,45 +1287,68 @@ int main(int argc, char **argv) {
 #endif
         for (; j < hdr.n_obs; ++j) log_s[j] = ln_scalar(sp[j]);
 
-        /* Cointegrating level regression s_t = alpha + gamma * f_t (full & 60% train) */
-        uint32_t split_lvl = (hdr.n_obs * 6u) / 10u;
+        /* Full-sample cointegrating level regression s_t = alpha + gamma * f_t */
         double lf_s = 0, ls_s = 0, lff_s = 0, lfs_s = 0;
-        double lf_t = 0, ls_t = 0, lff_t = 0, lfs_t = 0;
         for (uint32_t i = 0; i < hdr.n_obs; ++i) {
             double f = log_f[i], s = log_s[i];
             lf_s += f; ls_s += s; lff_s += f*f; lfs_s += f*s;
-            if (i < split_lvl) { lf_t += f; ls_t += s; lff_t += f*f; lfs_t += f*s; }
         }
         double mf_all = lf_s / hdr.n_obs, ms_all = ls_s / hdr.n_obs;
         double ecm_gamma = (lfs_s - hdr.n_obs * mf_all * ms_all) / (lff_s - hdr.n_obs * mf_all * mf_all);
         double ecm_alpha = ms_all - ecm_gamma * mf_all;
 
-        double mf_tr = lf_t / split_lvl, ms_tr = ls_t / split_lvl;
-        double gam_tr = (lfs_t - split_lvl * mf_tr * ms_tr) / (lff_t - split_lvl * mf_tr * mf_tr);
-        double alp_tr = ms_tr - gam_tr * mf_tr;
-
         for (uint32_t hi = 0; hi < 3; ++hi) {
             uint32_t h = horizons[hi];
-            uint32_t n_ret = hdr.n_obs - h;
-            uint32_t split = (n_ret * 6u) / 10u;
-            uint32_t n_oos = n_ret - split;
-
-            for (uint32_t i = 0; i < n_ret; ++i) {
-                ds_wrap[i] = log_s[i + h] - log_s[i];
-                df_wrap[i] = log_f[i + h] - log_f[i];
+            uint32_t n_raw = hdr.n_obs - h;
+            uint32_t n_ret = 0;
+            for (uint32_t i = 0; i < n_raw; ++i) {
+                if (seg_ids && seg_ids[i + h] != seg_ids[i]) continue;
+                ds_wrap[n_ret] = log_s[i + h] - log_s[i];
+                df_wrap[n_ret] = log_f[i + h] - log_f[i];
+                orig_i[n_ret]  = (uint64_t)i;
+                n_ret++;
             }
             for (uint32_t i = 0; i < hdr.block_len; ++i) {
-                ds_wrap[n_ret + i] = ds_wrap[i];
-                df_wrap[n_ret + i] = df_wrap[i];
+                ds_wrap[n_ret + i] = ds_wrap[i % n_ret];
+                df_wrap[n_ret + i] = df_wrap[i % n_ret];
             }
 
-            /* 1. OLS full & train/OOS */
+            /* Strict causal warm-up & non-overlapping train/OOS split */
+            const uint32_t W = 252u;
+            uint32_t warm_idx = W;
+            uint64_t min_init_day = orig_i[W - 1u] + (uint64_t)h;
+            while (warm_idx < n_ret && orig_i[warm_idx] < min_init_day) {
+                warm_idx++;
+            }
+            uint32_t split = (n_ret * 6u) / 10u;
+            uint32_t oos_start = split > warm_idx ? split : warm_idx;
+            uint32_t n_oos = n_ret - oos_start;
+            uint64_t oos_init_day = orig_i[oos_start];
+
+            /* Training returns strictly satisfy orig_i[j] + h <= oos_init_day (ZERO overlap!) */
+            uint32_t n_train = 0;
+            while (n_train < oos_start && orig_i[n_train] + (uint64_t)h <= oos_init_day) {
+                n_train++;
+            }
+
+            /* Training cointegrating level regression strictly on t < oos_init_day */
+            uint32_t split_lvl = (uint32_t)oos_init_day;
+            double lf_t = 0, ls_t = 0, lff_t = 0, lfs_t = 0;
+            for (uint32_t i = 0; i < split_lvl; ++i) {
+                double f = log_f[i], s = log_s[i];
+                lf_t += f; ls_t += s; lff_t += f*f; lfs_t += f*s;
+            }
+            double mf_tr = lf_t / split_lvl, ms_tr = ls_t / split_lvl;
+            double gam_tr = (lfs_t - split_lvl * mf_tr * ms_tr) / (lff_t - split_lvl * mf_tr * mf_tr);
+            double alp_tr = ms_tr - gam_tr * mf_tr;
+
+            /* 1. OLS full & non-overlapping train */
             double sum_s = 0, sum_f = 0, sum_ss = 0, sum_ff = 0, sum_sf = 0;
             double tr_s = 0, tr_f = 0, tr_ff = 0, tr_sf = 0;
             for (uint32_t i = 0; i < n_ret; ++i) {
                 double ds = ds_wrap[i], df = df_wrap[i];
                 sum_s += ds; sum_f += df; sum_ss += ds*ds; sum_ff += df*df; sum_sf += ds*df;
-                if (i < split) { tr_s += ds; tr_f += df; tr_ff += df*df; tr_sf += ds*df; }
+                if (i < n_train) { tr_s += ds; tr_f += df; tr_ff += df*df; tr_sf += ds*df; }
             }
             double ms = sum_s / n_ret, mf = sum_f / n_ret;
             double vss = sum_ss / n_ret - ms*ms;
@@ -1143,31 +1357,33 @@ int main(int argc, char **argv) {
             double beta_ols = vsf / vff;
             double he_ols_is = (vsf * vsf) / (vss * vff);
 
-            double mtr_s = tr_s / split, mtr_f = tr_f / split;
-            double beta_ols_tr = (tr_sf / split - mtr_s * mtr_f) / (tr_ff / split - mtr_f * mtr_f);
+            double mtr_s = tr_s / n_train, mtr_f = tr_f / n_train;
+            double beta_ols_tr = (tr_sf / n_train - mtr_s * mtr_f) / (tr_ff / n_train - mtr_f * mtr_f);
 
-            /* 2. ECM (full & train/OOS): ds_t = c + beta_ecm*df_t + delta*z_{t-h} */
+            /* 2. ECM (full & non-overlapping train): ds_t = c + beta_ecm*df_t + delta*z_{orig_i[t]} */
             double mz = 0, s_ff = 0, s_zz = 0, s_fz = 0, s_fs = 0, s_zs = 0;
             double mz_t = 0, t_ff = 0, t_zz = 0, t_fz = 0, t_fs = 0, t_zs = 0;
             for (uint32_t i = 0; i < n_ret; ++i) {
-                double z = log_s[i] - ecm_alpha - ecm_gamma * log_f[i];
+                uint64_t oi_t = orig_i[i];
+                double z = log_s[oi_t] - ecm_alpha - ecm_gamma * log_f[oi_t];
                 mz += z;
-                if (i < split) {
-                    double zt = log_s[i] - alp_tr - gam_tr * log_f[i];
+                if (i < n_train) {
+                    double zt = log_s[oi_t] - alp_tr - gam_tr * log_f[oi_t];
                     mz_t += zt;
                 }
             }
-            mz /= n_ret; mz_t /= split;
+            mz /= n_ret; mz_t /= n_train;
             for (uint32_t i = 0; i < n_ret; ++i) {
+                uint64_t oi_t = orig_i[i];
                 double dfc = df_wrap[i] - mf;
                 double dsc = ds_wrap[i] - ms;
-                double zc  = (log_s[i] - ecm_alpha - ecm_gamma * log_f[i]) - mz;
+                double zc  = (log_s[oi_t] - ecm_alpha - ecm_gamma * log_f[oi_t]) - mz;
                 s_ff += dfc*dfc; s_zz += zc*zc; s_fz += dfc*zc;
                 s_fs += dfc*dsc; s_zs += zc*dsc;
-                if (i < split) {
+                if (i < n_train) {
                     double dft = df_wrap[i] - mtr_f;
                     double dst = ds_wrap[i] - mtr_s;
-                    double zct = (log_s[i] - alp_tr - gam_tr * log_f[i]) - mz_t;
+                    double zct = (log_s[oi_t] - alp_tr - gam_tr * log_f[oi_t]) - mz_t;
                     t_ff += dft*dft; t_zz += zct*zct; t_fz += dft*zct;
                     t_fs += dft*dst; t_zs += zct*dst;
                 }
@@ -1177,7 +1393,8 @@ int main(int argc, char **argv) {
             double ecm_delta = (s_ff * s_zs - s_fz * s_fs) / det_e;
             double sse_ecm = 0.0;
             for (uint32_t i = 0; i < n_ret; ++i) {
-                double zc = (log_s[i] - ecm_alpha - ecm_gamma * log_f[i]) - mz;
+                uint64_t oi_t = orig_i[i];
+                double zc = (log_s[oi_t] - ecm_alpha - ecm_gamma * log_f[oi_t]) - mz;
                 double res = (ds_wrap[i] - ms) - beta_ecm * (df_wrap[i] - mf) - ecm_delta * zc;
                 sse_ecm += res * res;
             }
@@ -1186,8 +1403,9 @@ int main(int argc, char **argv) {
             double det_et = t_ff * t_zz - t_fz * t_fz;
             double beta_ecm_tr = (t_zz * t_fs - t_fz * t_zs) / det_et;
 
-            /* 3. OOS evaluation: Unhedged, OLS, ECM, Rolling-252d, DCC-EWMA */
-            const uint32_t W = 252u;
+            /* 3. Causal OOS evaluation: Unhedged, OLS, ECM, Rolling-252d, RiskMetrics EWMA
+             * Strictly zero look-ahead: at initiation day orig_i[v], ONLY returns u with
+             * orig_i[u] + h <= orig_i[v] have been observed (h-1 step lag on contiguous data). */
             double w_s = 0, w_f = 0, w_ff = 0, w_sf = 0;
             for (uint32_t i = 0; i < W; ++i) {
                 double ds = ds_wrap[i], df = df_wrap[i];
@@ -1209,18 +1427,34 @@ int main(int argc, char **argv) {
 
             if (hi == 0) {
                 double b0 = sig_sf / sig_ff;
-                for (uint32_t i = 0; i < W + h && i < hdr.n_obs; ++i)
+                for (uint32_t i = 0; i < hdr.n_obs; ++i)
                     ewma_path[(size_t)a * hdr.n_obs + i] = b0;
             }
 
-            for (uint32_t i = W; i < n_ret; ++i) {
+            uint32_t upd = W;
+            for (uint32_t v = warm_idx; v < n_ret; ++v) {
+                uint64_t cur_day = orig_i[v];
+                /* Incorporate only returns that completed on or before initiation day cur_day */
+                while (upd < v && orig_i[upd] + (uint64_t)h <= cur_day) {
+                    double ds_new = ds_wrap[upd], df_new = df_wrap[upd];
+                    double ds_old = ds_wrap[upd - W], df_old = df_wrap[upd - W];
+                    w_s  += ds_new - ds_old;
+                    w_f  += df_new - df_old;
+                    w_ff += df_new * df_new - df_old * df_old;
+                    w_sf += ds_new * df_new - ds_old * df_old;
+                    sig_ff = lam * sig_ff + oml * (df_new * df_new);
+                    sig_sf = lam * sig_sf + oml * (ds_new * df_new);
+                    if (sig_ff < 1e-12) sig_ff = 1e-12;
+                    upd++;
+                }
+
                 double b_roll = (w_sf / W - (w_s / W) * (w_f / W)) / (w_ff / W - (w_f / W) * (w_f / W));
                 double b_ewma = sig_sf / sig_ff;
-                if (hi == 0) ewma_path[(size_t)a * hdr.n_obs + i + h] = b_ewma;
+                if (hi == 0) ewma_path[(size_t)a * hdr.n_obs + cur_day] = b_ewma;
 
-                double ds = ds_wrap[i], df = df_wrap[i];
-                if (i >= split) {
-                    uint32_t oi = i - split;
+                if (v >= oos_start) {
+                    uint32_t oi = v - oos_start;
+                    double ds = ds_wrap[v], df = df_wrap[v];
                     double ro  = ds - beta_ols_tr * df;
                     double rec = ds - beta_ecm_tr * df;
                     double rrl = ds - b_roll * df;
@@ -1237,16 +1471,11 @@ int main(int argc, char **argv) {
                     be_sum += b_ewma; be_sum2 += b_ewma * b_ewma;
                     be_last = b_ewma;
                 }
-                /* Advance sliding 252d sums & EWMA covariance (zero look-ahead) */
-                double ds_old = ds_wrap[i - W], df_old = df_wrap[i - W];
-                w_s  += ds - ds_old;
-                w_f  += df - df_old;
-                w_ff += df*df - df_old*df_old;
-                w_sf += ds*df - ds_old*df_old;
-                sig_ff = lam * sig_ff + oml * (df * df);
-                sig_sf = lam * sig_sf + oml * (ds * df);
-                if (sig_ff < 1e-12) sig_ff = 1e-12;
             }
+            if (hi == 0) {
+                ewma_path[(size_t)a * hdr.n_obs + (hdr.n_obs - 1u)] = be_last;
+            }
+
             double var_u  = sum_u2 / n_oos  - (sum_u / n_oos) * (sum_u / n_oos);
             double var_o  = sum_o2 / n_oos  - (sum_o / n_oos) * (sum_o / n_oos);
             double var_ec = sum_ec2 / n_oos - (sum_ec / n_oos) * (sum_ec / n_oos);
@@ -1265,7 +1494,7 @@ int main(int argc, char **argv) {
             double be_var  = be_sum2 / n_oos - be_mean * be_mean;
             double be_std  = sqrt(be_var > 0.0 ? be_var : 0.0);
 
-            /* 4. VaR & ES (Historical + Cornish-Fisher) on OOS returns */
+            /* 4. VaR & ES (Historical + Cornish-Fisher) on populated OOS returns only */
             double vu95, eu95, vu99, eu99, vucf95, vucf99;
             double vh95, eh95, vh99, eh99, vhcf95, vhcf99;
             double vo95, eo95, vo99_d, eo99_d, vocf95_d, vocf99_d;
@@ -1273,13 +1502,12 @@ int main(int argc, char **argv) {
             compute_risk_metrics(r_ewma, n_oos, sort_sc, &vh95, &eh95, &vh99, &eh99, &vhcf95, &vhcf99);
             compute_risk_metrics(r_ols, n_oos, sort_sc, &vo95, &eo95, &vo99_d, &eo99_d, &vocf95_d, &vocf99_d);
 
-            /* 5. Circular Block Bootstrap (B replications) */
+            /* 5. Circular Block Bootstrap (B replications, branchless umulh Barrett remainder) */
             uint32_t n_blocks = (n_ret + hdr.block_len - 1u) / hdr.block_len;
-            for (uint32_t b = 0; b < hdr.n_boot; ++b) {
-                uint32_t *bs = b_starts + (size_t)b * n_blocks;
-                for (uint32_t k = 0; k < n_blocks; ++k) {
-                    bs[k] = (uint32_t)(xorshift64star(&rng_state) % (uint64_t)n_ret);
-                }
+            uint64_t q0 = (~0ULL) / (uint64_t)n_ret;
+            size_t total_starts = (size_t)hdr.n_boot * (size_t)n_blocks;
+            for (size_t s_idx = 0; s_idx < total_starts; ++s_idx) {
+                b_starts[s_idx] = barrett_rem_u64(xorshift64star(&rng_state), (uint64_t)n_ret, q0);
             }
             run_block_bootstrap(ds_wrap, df_wrap, n_ret, hdr.n_boot, hdr.block_len,
                                 b_starts, n_blocks, boot_b, boot_h);
@@ -1353,7 +1581,7 @@ int main(int argc, char **argv) {
     }
     double ll_grid_best = ss_gll[top_idx[0]];
 
-    /* Step E: Multi-start Nelder-Mead MLE refinement */
+    /* Step E: Multi-start Nelder-Mead MLE + Adaptive Multi-Restart Polishing */
     double best_mle_ll = -1e300;
     double best_th[8];
     memcpy(best_th, ss_grid + (size_t)top_idx[0] * 8u, 64);
@@ -1362,10 +1590,27 @@ int main(int argc, char **argv) {
         double cand_th[8];
         double cand_ll = nelder_mead_ss(y_mat, hdr.n_ss_obs, ss_mats,
                                         ss_grid + (size_t)top_idx[s] * 8u,
-                                        cand_th, 150);
+                                        cand_th, 160, 1.0);
         if (cand_ll > best_mle_ll) {
             best_mle_ll = cand_ll;
             memcpy(best_th, cand_th, 64);
+        }
+    }
+    /* Iterative multi-restart convergence polishing on the winning trajectory */
+    {
+        double scale = 0.8;
+        for (int r = 0; r < 10; ++r) {
+            double prev_ll = best_mle_ll;
+            double cand_th[8];
+            double cand_ll = nelder_mead_ss(y_mat, hdr.n_ss_obs, ss_mats,
+                                            best_th, cand_th, 200, scale);
+            if (cand_ll > best_mle_ll) {
+                best_mle_ll = cand_ll;
+                memcpy(best_th, cand_th, 64);
+            }
+            double gain = best_mle_ll - prev_ll;
+            if (gain < 1e-6 && scale <= 0.1) break;
+            if (gain < 0.05) scale *= 0.5;
         }
     }
 

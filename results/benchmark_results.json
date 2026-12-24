@@ -1,9 +1,16 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "hardware": {
     "cpu": "Apple M5 Max",
     "arch": "arm64",
-    "os": "macOS 27.3.1"
+    "os": "macOS 27.3.1",
+    "timer_note": "All 3 binaries read ARM64 CNTVCT_EL0 / CNTFRQ_EL0 directly. dist/oilhedge_arm64 targets macOS 14 LC_BUILD_VERSION for M1-M5 portability (XNU reports 24 MHz compatibility CNTFRQ_EL0), while Clang native SDK builds report 1 GHz CNTFRQ_EL0 on M5; both divide elapsed_ticks / cntfrq_hz into exact seconds."
+  },
+  "arm64_disassembly": {
+    "total_instructions": 3864,
+    "neon_vector_alu_perm": 595,
+    "neon_q_load_store": 301,
+    "neon_total": 896
   },
   "workload": {
     "cross_hedge_obs": 5582,
@@ -13,115 +20,135 @@
       5,
       21
     ],
+    "flags": 1,
     "n_boot": 2000,
     "block_len": 21,
     "ss_obs": 5856,
     "ss_grid_points": 2048,
     "ss_nelder_mead_starts": 8,
-    "ss_nelder_mead_max_iters": 150,
+    "ss_nelder_mead_initial_iters": 160,
+    "ss_nelder_mead_max_restarts": 10,
+    "ss_nelder_mead_restart_iters": 200,
     "total_output_doubles": 42234
   },
   "binaries": {
     "oilhedge_c": {
       "binary": "dist/oilhedge_c",
       "flags": "-O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize",
-      "size_bytes": 50744,
-      "sha256": "eb21f874d031aa92122201dcce2071ea36b49f7b0cc546e58411d968e058f7b0",
+      "size_bytes": 50712,
+      "sha256": "4c803032c17bb5d526fe06478abe98eaeb678cb7a69be5c33bf7c0457d7cc454",
       "n_trials": 7,
       "cntfrq_hz": 1000000000,
       "compute_ms_trials": [
-        353.894,
-        353.832,
-        353.926,
-        353.744,
-        353.746,
-        354.657,
-        353.684
+        461.814,
+        459.635,
+        460.677,
+        464.067,
+        456.794,
+        456.418,
+        456.049
       ],
-      "compute_ms_median": 353.832426,
-      "compute_ms_min": 353.684147,
-      "compute_ms_p95": 354.43767429999997,
-      "wall_ms_median": 357.17058298178017,
-      "wall_ms_min": 356.8625829939265
+      "compute_ms_median": 459.63457800000003,
+      "compute_ms_min": 456.049337,
+      "compute_ms_p95": 463.3911528,
+      "wall_ms_median": 463.1185419857502,
+      "wall_ms_min": 460.1214999856893
     },
     "oilhedge_c_simd": {
       "binary": "dist/oilhedge_c_simd",
-      "flags": "-O3 -mcpu=native -DUSE_NEON (<arm_neon.h>)",
-      "size_bytes": 50864,
-      "sha256": "dbe5e5d80aaae67dd911b379733933e2a7479c53c2dd63aaef1eedf513743996",
+      "flags": "-O3 -mcpu=native -DUSE_NEON (<arm_neon.h>, matched 4-chain/umulh/4-pt simplex)",
+      "size_bytes": 50816,
+      "sha256": "77ab2d09b5a9bcfd375ab58019e9a32637cb8744feeb5c1fa01191ff7ef9d1b7",
       "n_trials": 7,
       "cntfrq_hz": 1000000000,
       "compute_ms_trials": [
-        164.384,
-        164.575,
-        164.547,
-        164.568,
-        164.555,
-        164.488,
-        164.453
+        256.88,
+        257.007,
+        257.006,
+        256.997,
+        256.702,
+        257.109,
+        256.974
       ],
-      "compute_ms_median": 164.547156,
-      "compute_ms_min": 164.384218,
-      "compute_ms_p95": 164.5727947,
-      "wall_ms_median": 167.4082499812357,
-      "wall_ms_min": 167.0968329999596
+      "compute_ms_median": 256.997418,
+      "compute_ms_min": 256.702451,
+      "compute_ms_p95": 257.0781618,
+      "wall_ms_median": 261.06654200702906,
+      "wall_ms_min": 260.3849579754751
     },
     "oilhedge_arm64": {
       "binary": "dist/oilhedge_arm64",
       "flags": "Raw Apple Silicon ARM64+NEON Mach-O (zero libc/libm)",
-      "size_bytes": 33104,
-      "sha256": "b6e9536d08ffdcb775e93fd80f9d9e2038656bc5eb2b2342183ba5b9bd644f7a",
+      "size_bytes": 33152,
+      "sha256": "9c2d93d14727b23befb98ad316a7511a5b4f32c56bc9c2ff55bebb0f72914c06",
       "n_trials": 7,
       "cntfrq_hz": 24000000,
       "compute_ms_trials": [
-        138.652,
-        138.138,
-        138.888,
-        138.008,
-        140.254,
-        138.065,
-        138.326
+        213.277,
+        216.184,
+        213.255,
+        212.9,
+        215.154,
+        214.218,
+        213.592
       ],
-      "compute_ms_median": 138.32554166666665,
-      "compute_ms_min": 138.00841666666665,
-      "compute_ms_p95": 139.8441,
-      "wall_ms_median": 141.34754199767485,
-      "wall_ms_min": 140.69374999962747
+      "compute_ms_median": 213.59195833333334,
+      "compute_ms_min": 212.90045833333332,
+      "compute_ms_p95": 215.87510833333332,
+      "wall_ms_median": 217.09204200305976,
+      "wall_ms_min": 216.71016598702408
     }
   },
   "component_breakdown_ms": {
     "oilhedge_c": {
-      "block_bootstrap_ms": 142.71,
-      "ss_grid_2048_ms": 107.88,
-      "ss_nelder_mead_and_ch_ms": 103.31
+      "block_bootstrap_ms": 134.8,
+      "ss_grid_2048_ms": 117.54,
+      "ss_nelder_mead_and_ch_ms": 207.3
     },
     "oilhedge_c_simd": {
-      "block_bootstrap_ms": 42.69,
-      "ss_grid_2048_ms": 33.59,
-      "ss_nelder_mead_and_ch_ms": 88.48
+      "block_bootstrap_ms": 34.18,
+      "ss_grid_2048_ms": 39.79,
+      "ss_nelder_mead_and_ch_ms": 183.02
     },
     "oilhedge_arm64": {
-      "block_bootstrap_ms": 37.92,
-      "ss_grid_2048_ms": 28.63,
-      "ss_nelder_mead_and_ch_ms": 72.65
+      "block_bootstrap_ms": 37.49,
+      "ss_grid_2048_ms": 32.52,
+      "ss_nelder_mead_and_ch_ms": 143.58
     }
   },
+  "component_isolation_note": "Bootstrap isolated via B=2000 vs B=16 with identical SS grid & MLE. Grid isolated via 2,048-pt grid vs 16-pt grid containing the exact same top-8 starts (verified identical converged LL within 1e-5).",
   "python_numpy_baseline": {
-    "measured_boot_sub_ms": 5.981416994472966,
-    "measured_ss_4evals_ms": 245.51983299897984,
-    "estimated_full_boot_ms": 897.2125491709448,
-    "estimated_full_ss_ms": 228824.4843550492,
-    "estimated_full_total_ms": 229721.69690422015,
-    "note": "Extrapolated from real measured Python/NumPy sub-runs (200/30,000 bootstrap reps + 4/3,728 dense 4x4 Kalman evals) to avoid multi-minute Python wait."
+    "measured_boot_sub_ms": 6.197958980919793,
+    "measured_ss_4evals_ms": 253.84079100331292,
+    "estimated_full_boot_ms": 929.693847137969,
+    "estimated_full_ss_ms": 307655.03869601525,
+    "estimated_full_total_ms": 308584.7325431532,
+    "note": "Extrapolated from real measured Python/NumPy sub-runs (200/30,000 bootstrap reps + 4/4,848 dense 4x4 Kalman evals)."
   },
   "speedups": {
-    "arm64_vs_c_scalar": 2.558,
-    "arm64_vs_c_simd": 1.19,
-    "c_simd_vs_c_scalar": 2.15,
-    "arm64_vs_python_numpy_est": 1660.7
+    "arm64_vs_c_scalar": 2.152,
+    "arm64_vs_c_simd": 1.203,
+    "c_simd_vs_c_scalar": 1.788,
+    "arm64_vs_python_numpy_est": 1444.7
   },
   "parity": {
-    "max_abs_diff_arm64_vs_c_simd": 5.617039278149605e-09,
-    "max_abs_diff_arm64_vs_c_scalar": 5.580659490078688e-09
+    "arm64_vs_c_simd": {
+      "ch_max_abs": 4.6150583354886976e-14,
+      "ewma_path_max_abs": 5.81756864903582e-14,
+      "ss_gll_max_abs": 5.704350769519806e-09,
+      "ss_ll_mle_abs": 2.8550857678055763e-08,
+      "ss_theta_max_abs": 4.069464656974997e-06,
+      "ss_state_max_abs": 1.184191198433382e-06,
+      "overall_max_abs": 2.1002953403126412e-05
+    },
+    "arm64_vs_c_scalar": {
+      "ch_max_abs": 4.6618958693400714e-14,
+      "ewma_path_max_abs": 5.81756864903582e-14,
+      "ss_gll_max_abs": 5.580659490078688e-09,
+      "ss_ll_mle_abs": 2.8550857678055763e-08,
+      "ss_theta_max_abs": 4.069464656974997e-06,
+      "ss_state_max_abs": 1.184191198433382e-06,
+      "overall_max_abs": 2.1002953403126412e-05
+    }
   }
 }

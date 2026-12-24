@@ -9,7 +9,7 @@ Primary sources (100% public, zero API keys):
   - FRED daily spot benchmarks (sourced from U.S. EIA):
       DCOILWTICO.csv    (WTI Cushing Spot, $/bbl)
       DCOILBRENTEU.csv  (Europe Brent Spot, $/bbl)
-      DHOILNYH.csv      (NY Harbor No. 2 Heating Oil / ULSD, $/gal)
+      DHOILNYH.csv      (NY Harbor No. 2 Heating Oil, $/gal)
       DJFUELUSGULF.csv  (U.S. Gulf Coast Kerosene-Type Jet Fuel, $/gal)
       DGASUSGULF.csv    (U.S. Gulf Coast Conventional Gasoline, $/gal)
 
@@ -32,14 +32,13 @@ import struct
 import sys
 import urllib.request
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 MANIFEST_PATH = DATA_DIR / "manifest.json"
 
-SOURCES: List[Dict[str, str]] = [
+SOURCES: list[dict[str, str]] = [
     {
         "filename": "RCLC1d.xls",
         "series_id": "RCLC1",
@@ -138,7 +137,7 @@ def sha256_file(path: Path) -> str:
 # Pure-Python stdlib OLE2 / BIFF8 parser for EIA historical .xls workbooks
 # ---------------------------------------------------------------------------
 
-def _extract_ole2_stream(raw: bytes, target_names: Tuple[str, ...]) -> bytes:
+def _extract_ole2_stream(raw: bytes, target_names: tuple[str, ...]) -> bytes:
     """Extract the Workbook/Book stream from an OLE2 Compound Document."""
     if len(raw) < 512 or raw[:8] != b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1":
         raise ValueError("Not a valid OLE2 Compound File")
@@ -164,7 +163,7 @@ def _extract_ole2_stream(raw: bytes, target_names: Tuple[str, ...]) -> bytes:
         return raw[off : off + sector_size]
 
     # Collect FAT sector IDs from header DIFAT (109 entries) + DIFAT chain
-    fat_sec_ids: List[int] = []
+    fat_sec_ids: list[int] = []
     for i in range(109):
         sid = struct.unpack_from("<I", raw, 76 + 4 * i)[0]
         if sid not in (FREESECT, ENDOFCHAIN):
@@ -183,7 +182,7 @@ def _extract_ole2_stream(raw: bytes, target_names: Tuple[str, ...]) -> bytes:
         difat_sec = struct.unpack_from("<I", sec, 4 * n_ent)[0]
 
     fat_sec_ids = fat_sec_ids[:num_fat_sectors]
-    fat: List[int] = []
+    fat: list[int] = []
     for sid in fat_sec_ids:
         sec = read_sector(sid)
         fat.extend(struct.unpack(f"<{sector_size // 4}I", sec))
@@ -217,7 +216,7 @@ def _extract_ole2_stream(raw: bytes, target_names: Tuple[str, ...]) -> bytes:
 
     root_entry = next((e for e in entries if e[1] == 5), None)
     mini_stream = b""
-    minifat: List[int] = []
+    minifat: list[int] = []
     if root_entry and root_entry[2] not in (FREESECT, ENDOFCHAIN):
         mini_stream = read_chain(root_entry[2], root_entry[3])
     if num_minifat_sectors > 0 and first_minifat_sector not in (FREESECT, ENDOFCHAIN):
@@ -258,7 +257,7 @@ def _excel_serial_to_date(serial: float) -> dt.date:
     return base + dt.timedelta(days=days)
 
 
-def parse_eia_xls(path: Path) -> Dict[str, float]:
+def parse_eia_xls(path: Path) -> dict[str, float]:
     """Parse EIA daily historical .xls (sheet 'Data 1') -> {YYYY-MM-DD: float}."""
     raw = path.read_bytes()
     wb = _extract_ole2_stream(raw, ("Workbook", "Book"))
@@ -266,7 +265,7 @@ def parse_eia_xls(path: Path) -> Dict[str, float]:
     # Scan BOUNDSHEET records (0x0085) to locate 'Data 1' offset
     pos = 0
     n = len(wb)
-    sheets: List[Tuple[str, int]] = []
+    sheets: list[tuple[str, int]] = []
     while pos + 4 <= n:
         rec_id, rec_len = struct.unpack_from("<HH", wb, pos)
         data = wb[pos + 4 : pos + 4 + rec_len]
@@ -292,7 +291,7 @@ def parse_eia_xls(path: Path) -> Dict[str, float]:
         raise ValueError(f"Could not find Data sheet in {path.name}; sheets={sheets}")
 
     # Parse cells (row -> {col: val}) in the Data sheet
-    rows: Dict[int, Dict[int, float]] = {}
+    rows: dict[int, dict[int, float]] = {}
     pos = data_sheet_off
     while pos + 4 <= n:
         rec_id, rec_len = struct.unpack_from("<HH", wb, pos)
@@ -320,7 +319,7 @@ def parse_eia_xls(path: Path) -> Dict[str, float]:
                 if c in (0, 1):
                     rows.setdefault(r, {})[c] = _decode_rk(rk)
 
-    out: Dict[str, float] = {}
+    out: dict[str, float] = {}
     for r_idx in sorted(rows):
         rc = rows[r_idx]
         if 0 in rc and 1 in rc:
@@ -333,9 +332,9 @@ def parse_eia_xls(path: Path) -> Dict[str, float]:
     return out
 
 
-def parse_fred_csv(path: Path) -> Dict[str, float]:
+def parse_fred_csv(path: Path) -> dict[str, float]:
     """Parse FRED CSV (observation_date,VALUE) -> {YYYY-MM-DD: float}."""
-    out: Dict[str, float] = {}
+    out: dict[str, float] = {}
     with path.open("r", encoding="utf-8", newline="") as f:
         reader = csv.reader(f)
         header = next(reader, None)
@@ -352,7 +351,7 @@ def parse_fred_csv(path: Path) -> Dict[str, float]:
     return out
 
 
-def load_series(filename: str) -> Dict[str, float]:
+def load_series(filename: str) -> dict[str, float]:
     path = RAW_DIR / filename
     if filename.endswith(".xls"):
         return parse_eia_xls(path)
@@ -373,7 +372,18 @@ def download_file(url: str, dest: Path) -> None:
     os.replace(tmp, dest)
 
 
-def write_manifest() -> None:
+def write_manifest(downloaded_files: set[str]) -> None:
+    """Write data/manifest.json while preserving retrieved_utc for unchanged cached files."""
+    prev_by_name: dict[str, dict] = {}
+    if MANIFEST_PATH.is_file():
+        try:
+            prev_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            for item in prev_manifest.get("files", []):
+                if isinstance(item, dict) and "filename" in item:
+                    prev_by_name[item["filename"]] = item
+        except Exception:
+            prev_by_name = {}
+
     entries = []
     now_utc = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     for src in SOURCES:
@@ -382,6 +392,17 @@ def write_manifest() -> None:
             raise FileNotFoundError(f"Missing required raw file: {path}")
         series = load_series(src["filename"])
         dates = sorted(series.keys())
+        file_sha = sha256_file(path)
+        prev = prev_by_name.get(src["filename"])
+        if (
+            src["filename"] not in downloaded_files
+            and prev is not None
+            and prev.get("sha256") == file_sha
+            and prev.get("retrieved_utc")
+        ):
+            retrieved_utc = prev["retrieved_utc"]
+        else:
+            retrieved_utc = now_utc
         entries.append(
             {
                 "filename": src["filename"],
@@ -392,13 +413,13 @@ def write_manifest() -> None:
                 "format": src["format"],
                 "url": src["url"],
                 "bytes": path.stat().st_size,
-                "sha256": sha256_file(path),
+                "sha256": file_sha,
                 "n_observations": len(series),
                 "first_date": dates[0] if dates else None,
                 "last_date": dates[-1] if dates else None,
                 "min_value": min(series.values()) if series else None,
                 "max_value": max(series.values()) if series else None,
-                "retrieved_utc": now_utc,
+                "retrieved_utc": retrieved_utc,
             }
         )
     manifest = {
@@ -415,15 +436,16 @@ def write_manifest() -> None:
 
 def cmd_download(refresh: bool) -> int:
     RAW_DIR.mkdir(parents=True, exist_ok=True)
-    # Remove any unexpected leftover files only if refreshing? No, fail if unexpected exist.
+    downloaded_files: set[str] = set()
     for src in SOURCES:
         dest = RAW_DIR / src["filename"]
         if refresh or not dest.is_file():
             print(f"[fetch] downloading {src['filename']} from {src['url']} ...")
             download_file(src["url"], dest)
+            downloaded_files.add(src["filename"])
         else:
-            print(f"[fetch] already present: {src['filename']}")
-    write_manifest()
+            print(f"[fetch] already present (preserving retrieval timestamp): {src['filename']}")
+    write_manifest(downloaded_files)
     print(f"[fetch] pinned {len(SOURCES)} files in data/manifest.json")
     return 0
 
@@ -458,8 +480,7 @@ def cmd_verify() -> int:
         print(f"ERROR: manifest filename set mismatch: missing={missing} extra={extra}", file=sys.stderr)
         return 1
 
-    actual_names = {p.name for p in RAW_DIR.iterdir() if not p.name.startswith(".")}
-    # Fail closed on ANY hidden files too (except nothing — reject everything not in EXPECTED_FILENAMES!)
+    # Reject any unexpected or hidden files in data/raw
     all_raw_entries = {p.name for p in RAW_DIR.iterdir()}
     if all_raw_entries != EXPECTED_FILENAMES:
         missing = sorted(EXPECTED_FILENAMES - all_raw_entries)

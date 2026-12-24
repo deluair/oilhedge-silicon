@@ -19,12 +19,13 @@ Enforces all 8 hardening rules:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
+import re
 import struct
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_BIN = REPO_ROOT / "dist" / "oilhedge_arm64"
@@ -50,10 +51,11 @@ STAT_ST_MODE = 4    # u16
 STAT_ST_INO = 8     # u64
 STAT_ST_SIZE = 96   # i64
 
-O_RDONLY = 0
-O_WRONLY_CREAT = 0x201  # O_WRONLY (1) | O_CREAT (0x200), NO O_TRUNC!
+O_RDONLY_NB = 0x0004       # O_RDONLY | O_NONBLOCK (never hang on FIFOs!)
+O_WRONLY_CREAT_NB = 0x0205 # O_WRONLY (1) | O_CREAT (0x200) | O_NONBLOCK (4), NO O_TRUNC!
 PROT_RW = 3
 MAP_PRIV_ANON = 0x1002
+FLAG_SEG_IDS = 1
 
 # Exact exit codes matching c_ref/oilhedge_ref.c
 EXIT_OK = 0
@@ -91,8 +93,8 @@ class ConstPool:
     """16-byte aligned duplicated .2d constant pool indexed from x28."""
 
     def __init__(self) -> None:
-        self.slots: List[Tuple[int, int]] = []
-        self.key_to_off: Dict[Tuple[int, int], int] = {}
+        self.slots: list[tuple[int, int]] = []
+        self.key_to_off: dict[tuple[int, int], int] = {}
 
     def add_u64_pair(self, lo: int, hi: int) -> int:
         key = (lo & 0xFFFFFFFFFFFFFFFF, hi & 0xFFFFFFFFFFFFFFFF)
@@ -119,9 +121,9 @@ class Arm64Asm:
     """Strict ARM64 + NEON instruction encoder with zero-x18 and SP/XZR guards."""
 
     def __init__(self) -> None:
-        self.code: List[int] = []
-        self.labels: Dict[str, int] = {}
-        self.fixups: List[Tuple[int, str, str]] = []
+        self.code: list[int] = []
+        self.labels: dict[str, int] = {}
+        self.fixups: list[tuple[int, str, str]] = []
         self.neon_count = 0
 
     @staticmethod
@@ -448,6 +450,9 @@ class Arm64Asm:
     def fneg_d(self, vd: int, vn: int) -> None:
         self.emit(0x1E614000 | (self._vreg(vn) << 5) | self._vreg(vd))
 
+    def fabs_d(self, vd: int, vn: int) -> None:
+        self.emit(0x1E60C000 | (self._vreg(vn) << 5) | self._vreg(vd))
+
     def fcmp_d(self, vn: int, vm: int) -> None:
         self.emit(0x1E602000 | (self._vreg(vm) << 16) | (self._vreg(vn) << 5))
 
@@ -568,7 +573,7 @@ class Arm64Asm:
         return struct.pack(f"<{len(words)}I", *words)
 
 
-def build_kernel() -> Tuple[bytes, bytes, int]:
+def build_kernel() -> tuple[bytes, bytes, int]:
     """Assemble the complete ARM64+NEON kernel. Returns (text_bytes, const_bytes, neon_count)."""
     a = Arm64Asm()
     cp = ConstPool()
@@ -578,45 +583,38 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     # Place hot _ln_2d and _exp_2d constants in paired slots for ldp q, q!
     # =========================================================================
     C_SUB_THRESH = cp.add_u64(0x0010000000000000)   # 0
-    C_TWO54      = cp.add_f64(18014398509481984.0)  # 16
+    cp.add_f64(18014398509481984.0)                 # 16 (paired with C_SUB_THRESH via ldp)
     C_ONE        = cp.add_f64(1.0)                  # 32
-    C_NEG54      = cp.add_f64(-54.0)                # 48
+    cp.add_f64(-54.0)                               # 48 (paired with C_ONE via ldp)
     C_ZERO       = cp.add_f64(0.0)                  # 64
     C_SQRT_HALF  = cp.add_u64(0x3FE6A09E667F3BCD)   # 80
     C_LN_C0      = cp.add_f64(3.33333333333333315e-01)
-    C_LN_C1      = cp.add_f64(2.00000000000004396e-01)
+    cp.add_f64(2.00000000000004396e-01)             # paired with C_LN_C0
     C_LN_C2      = cp.add_f64(1.42857142854005609e-01)
-    C_LN_C3      = cp.add_f64(1.11111111961110801e-01)
+    cp.add_f64(1.11111111961110801e-01)             # paired with C_LN_C2
     C_LN_C4      = cp.add_f64(9.09089779538095333e-02)
-    C_LN_C5      = cp.add_f64(7.69312108217418272e-02)
+    cp.add_f64(7.69312108217418272e-02)             # paired with C_LN_C4
     C_LN_C6      = cp.add_f64(6.63435614466663104e-02)
-    C_LN_C7      = cp.add_f64(6.54360851578949521e-02)
+    cp.add_f64(6.54360851578949521e-02)             # paired with C_LN_C6
     C_LN2_HI_LN  = cp.add_u64(0x3FE62E42FEFA3800)
-    C_LN2_LO_LN  = cp.add_u64(0x3D2EF35793C76730)
-    # 6-term minimax for inner Kalman ln(del >= 1.0) (< 4.4 ULP, 1e-15 accuracy)
-    C_LNF_C0     = cp.add_u64(0x3FD55555555553B6)
-    C_LNF_C1     = cp.add_u64(0x3FC9999999B88BE6)
-    C_LNF_C2     = cp.add_u64(0x3FC249246288CB40)
-    C_LNF_C3     = cp.add_u64(0x3FBC71FCEA645FA5)
-    C_LNF_C4     = cp.add_u64(0x3FB7382960329396)
-    C_LNF_C5     = cp.add_u64(0x3FB546DE8AA81BBF)
+    cp.add_u64(0x3D2EF35793C76730)                  # C_LN2_LO_LN (paired)
 
     # _exp_2d constants
     C_INV_LN2    = cp.add_u64(0x3FF71547652B82FE)
-    C_LN2_HI_EX  = cp.add_u64(0x3FE62E42FEE00000)
+    cp.add_u64(0x3FE62E42FEE00000)                  # C_LN2_HI_EX (paired)
     C_LN2_LO_EX  = cp.add_u64(0x3DEA39EF35793C76)
     C_EXP_C2     = cp.add_f64(0.5)
-    C_EXP_C3     = cp.add_f64(1.0 / 6.0)
+    cp.add_f64(1.0 / 6.0)
     C_EXP_C4     = cp.add_f64(1.0 / 24.0)
-    C_EXP_C5     = cp.add_f64(1.0 / 120.0)
+    cp.add_f64(1.0 / 120.0)
     C_EXP_C6     = cp.add_f64(1.0 / 720.0)
-    C_EXP_C7     = cp.add_f64(1.0 / 5040.0)
+    cp.add_f64(1.0 / 5040.0)
     C_EXP_C8     = cp.add_f64(1.0 / 40320.0)
-    C_EXP_C9     = cp.add_f64(1.0 / 362880.0)
+    cp.add_f64(1.0 / 362880.0)
     C_EXP_C10    = cp.add_f64(1.0 / 3628800.0)
-    C_EXP_C11    = cp.add_f64(1.0 / 39916800.0)
+    cp.add_f64(1.0 / 39916800.0)
     C_EXP_C12    = cp.add_f64(1.0 / 479001600.0)
-    C_EXP_C13    = cp.add_f64(1.0 / 6227020800.0)
+    cp.add_f64(1.0 / 6227020800.0)
     C_BIAS1023   = cp.add_u64(1023)
 
     # Scalar & domain constants
@@ -630,7 +628,6 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     C_025        = cp.add_f64(0.25)
     C_EPS30      = cp.add_f64(1e-30)
     C_EPS12      = cp.add_f64(1e-12)
-    C_NEG1E30    = cp.add_f64(-1e30)
     C_NEG1E300   = cp.add_f64(-1e300)
     C_EXP_MIN    = cp.add_f64(-745.1332191019412)
     C_EXP_MAX    = cp.add_f64(709.782712893384)
@@ -657,7 +654,12 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     C_P975       = cp.add_f64(0.975)
     C_16         = cp.add_f64(16.0)
     C_8          = cp.add_f64(8.0)
-    C_NM_TOL     = cp.add_f64(1e-7)
+    C_NM_FTOL    = cp.add_f64(1e-8)
+    C_NM_UTOL    = cp.add_f64(1e-5)
+    C_RST_GAIN   = cp.add_f64(1e-6)
+    C_RST_DEC    = cp.add_f64(0.05)
+    C_RST_MIN    = cp.add_f64(0.1)
+    C_RST_INIT   = cp.add_f64(0.8)
     C_NEG5       = cp.add_f64(-5.0)
     C_NEG6       = cp.add_f64(-6.0)
     C_NEG9       = cp.add_f64(-9.0)
@@ -1008,10 +1010,10 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     # Preserves q8..q15 on stack.
     # =========================================================================
     a.label("_run_block_bootstrap")
-    a.stp_q_pre(8, 9, SP, -64)
-    a.stp_q_off(10, 11, SP, 16)
-    a.stp_q_off(12, 13, SP, 32)
-    a.stp_q_off(14, 15, SP, 48)
+    a.stp_q_pre(8, 9, SP, -128)
+    a.stp_q_off(10, 11, SP, 32)
+    a.stp_q_off(12, 13, SP, 64)
+    a.stp_q_off(14, 15, SP, 96)
 
     # inv_n = 1.0 / (n_blocks * block_len) -> keep on stack? Better: keep in d31?
     # Wait: inside loop we use v0..v19 (4 chains x 5 stats) + v20..v27 (loads).
@@ -1184,10 +1186,10 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.b("_rbb_b_loop")
 
     a.label("_rbb_done")
-    a.ldp_q_off(14, 15, SP, 48)
-    a.ldp_q_off(12, 13, SP, 32)
-    a.ldp_q_off(10, 11, SP, 16)
-    a.ldp_q_post(8, 9, SP, 64)
+    a.ldp_q_off(14, 15, SP, 96)
+    a.ldp_q_off(12, 13, SP, 64)
+    a.ldp_q_off(10, 11, SP, 32)
+    a.ldp_q_post(8, 9, SP, 128)
     a.ret()
 
     # =========================================================================
@@ -1260,9 +1262,9 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.stp_x_off(21, 22, SP, 32)
     a.stp_x_off(23, 24, SP, 48)
     a.stp_q_pre(8, 9, SP, -128)
-    a.stp_q_off(10, 11, SP, 16)
-    a.stp_q_off(12, 13, SP, 32)
-    a.stp_q_off(14, 15, SP, 48)
+    a.stp_q_off(10, 11, SP, 32)
+    a.stp_q_off(12, 13, SP, 64)
+    a.stp_q_off(14, 15, SP, 96)
     # Allocate 704-byte parameter frame on stack -> x24 = SP
     a.sub_imm(SP, SP, 704)
     a.mov_sp(24, SP)
@@ -1563,18 +1565,22 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.fadd_2d(10, 10, 18); a.fadd_2d(11, 11, 19)      # acc += quad
     a.fadd_2d(10, 10, 16); a.fadd_2d(11, 11, 17)      # acc += 2*t
 
-    # Estrin 6-term minimax poly(t2) -> acc += (2*t * t2) * poly!
+    # Estrin 8-term minimax poly(t2) (IDENTICAL coefficients to Mode 2 _ln_2d!)
     # Live: t2(14,15), 2*t(16,17), t4(28,29). Free: v18..v27, v30, v31!
     a.fmul_2d(16, 16, 14); a.fmul_2d(17, 17, 15)      # 2*t*t2 (16,17)
-    a.ldp_q_off(18, 19, 28, C_LNF_C0)                 # c0, c1
-    a.ldp_q_off(20, 21, 28, C_LNF_C2)                 # c2, c3
-    a.ldp_q_off(22, 23, 28, C_LNF_C4)                 # c4, c5
-    a.mov_v(26, 18); a.fmla_2d(18, 14, 19); a.fmla_2d(26, 15, 19)  # p01A(18), p01B(26)
-    a.mov_v(27, 20); a.fmla_2d(20, 14, 21); a.fmla_2d(27, 15, 21)  # p23A(20), p23B(27)
-    a.mov_v(30, 22); a.fmla_2d(22, 14, 23); a.fmla_2d(30, 15, 23)  # p45A(22), p45B(30)
-    a.fmla_2d(20, 28, 22); a.fmla_2d(27, 29, 30)                   # p23 + t4*p45
-    a.fmla_2d(18, 28, 20); a.fmla_2d(26, 29, 27)                   # polyA(18), polyB(26)
-    a.fmla_2d(10, 16, 18); a.fmla_2d(11, 17, 26)                   # acc += (2*t*t2)*poly
+    a.ldp_q_off(18, 19, 28, C_LN_C0)                  # c0, c1
+    a.ldp_q_off(20, 21, 28, C_LN_C2)                  # c2, c3
+    a.mov_v(24, 18); a.fmla_2d(18, 14, 19); a.fmla_2d(24, 15, 19)  # p01A(18), p01B(24)
+    a.mov_v(25, 20); a.fmla_2d(20, 14, 21); a.fmla_2d(25, 15, 21)  # p23A(20), p23B(25)
+    a.fmla_2d(18, 28, 20); a.fmla_2d(24, 29, 25)                   # lo_pA(18), lo_pB(24)
+    a.ldp_q_off(20, 21, 28, C_LN_C4)                  # c4, c5
+    a.ldp_q_off(22, 23, 28, C_LN_C6)                  # c6, c7
+    a.mov_v(26, 20); a.fmla_2d(20, 14, 21); a.fmla_2d(26, 15, 21)  # p45A(20), p45B(26)
+    a.mov_v(27, 22); a.fmla_2d(22, 14, 23); a.fmla_2d(27, 15, 23)  # p67A(22), p67B(27)
+    a.fmla_2d(20, 28, 22); a.fmla_2d(26, 29, 27)                   # hi_pA(20), hi_pB(26)
+    a.fmul_2d(28, 28, 28); a.fmul_2d(29, 29, 29)                   # t8A(28), t8B(29)
+    a.fmla_2d(18, 28, 20); a.fmla_2d(24, 29, 26)                   # polyA(18), polyB(24)
+    a.fmla_2d(10, 16, 18); a.fmla_2d(11, 17, 24)                   # acc += (2*t*t2)*poly
 
     a.sub_imm(9, 9, 1)
     a.b("_ss4_t_loop")
@@ -1592,9 +1598,9 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.stp_q_off(10, 11, 23, 0)             # store ll_out[0..3]
 
     a.add_imm(SP, SP, 704)
-    a.ldp_q_off(14, 15, SP, 48)
-    a.ldp_q_off(12, 13, SP, 32)
-    a.ldp_q_off(10, 11, SP, 16)
+    a.ldp_q_off(14, 15, SP, 96)
+    a.ldp_q_off(12, 13, SP, 64)
+    a.ldp_q_off(10, 11, SP, 32)
     a.ldp_q_post(8, 9, SP, 128)
     a.ldp_x_off(23, 24, SP, 48)
     a.ldp_x_off(21, 22, SP, 32)
@@ -1616,9 +1622,9 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.stp_x_off(23, 24, SP, 48)
     a.stp_x_off(25, 26, SP, 64)
     a.stp_q_pre(8, 9, SP, -128)
-    a.stp_q_off(10, 11, SP, 16)
-    a.stp_q_off(12, 13, SP, 32)
-    a.stp_q_off(14, 15, SP, 48)
+    a.stp_q_off(10, 11, SP, 32)
+    a.stp_q_off(12, 13, SP, 64)
+    a.stp_q_off(14, 15, SP, 96)
     # 256B local scratch for z[4](0), d[4](32), se_log[4](64), se_usd[4](96), params(128..255)
     a.sub_imm(SP, SP, 256)
     a.mov_sp(26, SP)
@@ -1796,9 +1802,9 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.label("_ssf_ret")
     a.fmov_d(0, 13)                    # return ll in d0
     a.add_imm(SP, SP, 256)
-    a.ldp_q_off(14, 15, SP, 48)
-    a.ldp_q_off(12, 13, SP, 32)
-    a.ldp_q_off(10, 11, SP, 16)
+    a.ldp_q_off(14, 15, SP, 96)
+    a.ldp_q_off(12, 13, SP, 64)
+    a.ldp_q_off(10, 11, SP, 32)
     a.ldp_q_post(8, 9, SP, 128)
     a.ldp_x_off(25, 26, SP, 64)
     a.ldp_x_off(23, 24, SP, 48)
@@ -1856,24 +1862,27 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ret()
 
     # =========================================================================
-    # Helper: _nelder_mead_ss(x0=y_mat, x1=T, x2=mats, x3=th_init, x4=th_best) -> d0=best_ll
-    # 150 iterations of 8-D speculative 4-point NEON Nelder-Mead!
+    # Helper: _nelder_mead_ss(x0=y_mat, x1=T, x2=mats, x3=th_init, x4=th_best,
+    #                         x5=max_iters, d0=step_scale) -> d0=best_ll
+    # Speculative 4-point NEON Nelder-Mead with both f_spread and u_diam checks!
     # =========================================================================
     # Local frame (1440 bytes, base x24):
-    #   0..575   : simp[9][8] (9 * 64 = 576B)
-    #   576..647 : fval[9]    (72B, pad to 80 -> 656)
-    #   656..719 : cen[8]     (64B)
-    #   720..975 : trial_u[4][8] (xr, xe, xoc, xic = 256B)
-    #   976..1231: trial_th[4][8] (256B)
+    #   0..575    : simp[9][8] (9 * 64 = 576B)
+    #   576..647  : fval[9]    (72B, pad to 80 -> 656)
+    #   656..719  : cen[8]     (64B)
+    #   720..975  : trial_u[4][8] (xr, xe, xoc, xic = 256B)
+    #   976..1231 : trial_th[4][8] (256B)
     #   1232..1263: ll4[4]    (32B)
-    #   1264..1343: ord[9]    (9*8 = 72B -> 1344)
-    NM_SIMP = 0
-    NM_FVAL = 576
-    NM_CEN  = 656
-    NM_TU   = 720
-    NM_TTH  = 976
-    NM_LL4  = 1232
-    NM_ORD  = 1264
+    #   1264..1335: ord[9]    (9*8 = 72B)
+    #   1344..1351: step_scale (8B)
+    NM_SIMP  = 0
+    NM_FVAL  = 576
+    NM_CEN   = 656
+    NM_TU    = 720
+    NM_TTH   = 976
+    NM_LL4   = 1232
+    NM_ORD   = 1264
+    NM_SCALE = 1344
 
     a.label("_nelder_mead_ss")
     a.stp_x_pre(29, 30, SP, -80)
@@ -1889,13 +1898,16 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.mov_reg(21, 2)   # mats
     a.mov_reg(22, 3)   # th_init
     a.mov_reg(23, 4)   # th_best
+    a.mov_reg(26, 5)   # max_iters
+    a.str_d(0, 24, NM_SCALE)
 
     # simp[0] = theta_to_u(th_init)
     a.mov_reg(0, 22)
     a.mov_reg(1, 24)
     a.bl("_theta_to_u")
 
-    # Initialize simp[1..8] = simp[0] + step[i-1] * e_{i-1}
+    # Initialize simp[1..8] = simp[0] + step[i-1] * step_scale * e_{i-1}
+    a.ldr_d(2, 24, NM_SCALE)
     step_offs = [C_STEP_A, C_STEP_B, C_STEP_B, C_P05, C_STEP_B, C_STEP_B, C_P05, C_STEP_A]
     for i in range(1, 9):
         dst = i * 64
@@ -1905,7 +1917,7 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
         joff = (i - 1) * 8
         a.ldr_d(0, 24, dst + joff)
         a.ldr_d(1, 28, step_offs[i - 1])
-        a.fadd_d(0, 0, 1)
+        a.fmadd_d(0, 1, 2, 0)
         a.str_d(0, 24, dst + joff)
 
     # Evaluate initial 9 vertices in 3 calls to _ss_kalman_ll_4pt (0..3, 4..7, 8+pad)!
@@ -1923,10 +1935,10 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
             a.ldr_d(0, 24, NM_LL4 + k * 8)
             a.str_d(0, 24, NM_FVAL + (batch_start + k) * 8)
 
-    # Main 150-iteration loop (x25 = iter)
+    # Main max_iters loop (x25 = iter, x26 = max_iters)
     a.movz(25, 0)
     a.label("_nm_iter")
-    a.cmp_imm(25, 150)
+    a.cmp_reg(25, 26)
     a.b_cond("hs", "_nm_done")
 
     # Initialize ord[0..8] = 0..8 and selection-sort descending by fval
@@ -1965,9 +1977,31 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldr_d_reg(0, 13, 8)              # f_best
     a.ldr_d_reg(1, 13, 10)             # f_worst
     a.fsub_d(2, 0, 1)
-    a.ldr_d(3, 28, C_NM_TOL)
+    a.ldr_d(3, 28, C_NM_FTOL)
     a.fcmp_d(2, 3)
+    a.b_cond("ge", "_nm_not_conv")
+    # Also verify simplex L-infinity diameter < 1e-5 before stopping
+    a.ldr_d(4, 28, C_ZERO)             # u_diam = 0.0
+    a.lsl_imm(14, 8, 6); a.add_reg(14, 24, 14)   # &simp[best]
+    a.movz(11, 1)
+    a.label("_nm_diam_i")
+    a.cmp_imm(11, 9); a.b_cond("hs", "_nm_diam_chk")
+    a.add_imm(12, 24, NM_ORD); a.ldr_x_reg(12, 12, 11)
+    a.lsl_imm(15, 12, 6); a.add_reg(15, 24, 15)  # &simp[ord[i]]
+    a.movz(0, 0)
+    a.label("_nm_diam_j")
+    a.cmp_imm(0, 8); a.b_cond("hs", "_nm_diam_inext")
+    a.ldr_d_reg(5, 15, 0); a.ldr_d_reg(6, 14, 0)
+    a.fsub_d(5, 5, 6); a.fabs_d(5, 5)
+    a.fcmp_d(5, 4); a.fcsel_d(4, 5, 4, "gt")
+    a.add_imm(0, 0, 1); a.b("_nm_diam_j")
+    a.label("_nm_diam_inext")
+    a.add_imm(11, 11, 1); a.b("_nm_diam_i")
+    a.label("_nm_diam_chk")
+    a.ldr_d(3, 28, C_NM_UTOL)
+    a.fcmp_d(4, 3)
     a.b_cond("lt", "_nm_done")
+    a.label("_nm_not_conv")
 
     # Compute centroid cen[0..7] of ord[0..7] using NEON .2d (4 vectors = 8 doubles)
     a.zero_v(0); a.zero_v(1); a.zero_v(2); a.zero_v(3)
@@ -2252,7 +2286,16 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     S_ASSET_A   = 1320
     S_HI_IDX    = 1328
     S_REC_PTR   = 1336
-    S_FRAME_SZ  = 1440
+    S_FLAGS     = 1344
+    S_SEG_IDS   = 1352
+    S_ORIG_I    = 1360
+    S_WARM_IDX  = 1368
+    S_OOS_START = 1376
+    S_OOS_DAY   = 1384
+    S_N_TRAIN   = 1392
+    S_RST_SCALE = 1400
+    S_PREV_LL   = 1408
+    S_FRAME_SZ  = 1536
 
     a.label("_start")
     a.adr(28, "_const_pool")           # x28 = &__const globally!
@@ -2267,8 +2310,8 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldr_x(19, 1, 8)                  # x19 = argv[1] (in_path)
     a.ldr_x(20, 1, 16)                 # x20 = argv[2] (out_path)
 
-    # 2. open(in_path, O_RDONLY, 0)
-    a.mov_reg(0, 19); a.movz(1, O_RDONLY); a.movz(2, 0)
+    # 2. open(in_path, O_RDONLY | O_NONBLOCK, 0) so FIFOs never block before fstat
+    a.mov_reg(0, 19); a.movz(1, O_RDONLY_NB); a.movz(2, 0)
     a.movz(16, SYS_OPEN); a.svc(0x80)
     a.b_cond("cc", "_open_in_ok")
     a.movz(0, EXIT_OPEN_IN); a.b("_exit_code")
@@ -2304,8 +2347,8 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.label("_in_size_ok")
     a.str_x(0, 27, S_IN_SIZE)
 
-    # 4. TOCTOU-free aliasing guard: open(out_path, O_WRONLY|O_CREAT, 0644) NO O_TRUNC!
-    a.mov_reg(0, 20); a.movz(1, O_WRONLY_CREAT); a.movz(2, 0o644)
+    # 4. TOCTOU-free aliasing guard: open(out_path, O_WRONLY|O_CREAT|O_NONBLOCK, 0644) NO O_TRUNC!
+    a.mov_reg(0, 20); a.movz(1, O_WRONLY_CREAT_NB); a.movz(2, 0o644)
     a.movz(16, SYS_OPEN); a.svc(0x80)
     a.b_cond("cc", "_open_out_ok")
     a.movz(0, EXIT_OPEN_OUT); a.b("_exit_code")
@@ -2368,7 +2411,7 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.label("_read_err")
     a.movz(0, EXIT_IO_READ); a.b("_exit_code")
 
-    # 6. Validate Header on private buffer
+    # 6. Canonical Header Validation on private buffer (strict order: 20 -> 21 -> 22 -> 23)
     a.label("_hdr_check")
     a.ldr_x(19, 27, S_IN_BUF)
     a.ldr_w(0, 19, 0)                  # magic
@@ -2376,39 +2419,49 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.cmp_reg(0, 1); a.b_cond("ne", "_bad_hdr")
     a.ldr_w(0, 19, 4)                  # version == 1
     a.cmp_imm(0, 1); a.b_cond("ne", "_bad_hdr")
-    a.ldr_w(0, 19, 12)                 # flags == 0
-    a.cbnz(0, "_bad_hdr")
+    a.ldr_w(21, 19, 12)                # flags
+    a.str_x(21, 27, S_FLAGS)
     a.ldr_w(20, 19, 8)                 # mode
-    a.cmp_imm(20, 2); a.b_cond("eq", "_mode_probe")
-    a.cmp_imm(20, 1); a.b_cond("eq", "_mode_comp")
+    a.cmp_imm(20, 2); a.b_cond("eq", "_mode_probe_hdr")
+    a.cmp_imm(20, 1); a.b_cond("eq", "_mode_comp_hdr")
     a.label("_bad_hdr")
     a.movz(0, EXIT_BAD_HEADER); a.b("_exit_code")
+
+    a.label("_mode_probe_hdr")
+    a.cbnz(21, "_bad_hdr")             # Mode 2 requires flags == 0
+    a.b("_mode_probe")
+
+    a.label("_mode_comp_hdr")
+    a.cmp_imm(21, 1); a.b_cond("hi", "_bad_hdr")   # Mode 1 allows flags in {0, 1}
+    a.b("_mode_comp")
 
     # =========================================================================
     # MODE 2: DIRECT TRANSCENDENTAL MATH PROBE (_ln_2d & _exp_2d)
     # =========================================================================
     a.label("_mode_probe")
+    # 1) Dims & exact file size -> 21
     a.ldr_w(0, 19, 16)                 # n_obs
     a.cmp_imm(0, 1); a.b_cond("lo", "_bad_dims")
     a.mov_imm64(1, 65536)
     a.cmp_reg(0, 1); a.b_cond("hi", "_bad_dims")
-    # Remaining fields must be 0
     for off in (20, 24, 28, 32, 36, 40, 44):
         a.ldr_w(1, 19, off); a.cbnz(1, "_bad_dims")
     a.ldr_x(1, 19, 56); a.cbnz(1, "_bad_dims")
     a.str_x(0, 27, S_N_OBS)
-    # Exact file size = 64 + 16 * n_obs
     a.lsl_imm(1, 0, 4); a.add_imm(1, 1, 64)
     a.ldr_x(2, 27, S_IN_SIZE)
     a.cmp_reg(1, 2); a.b_cond("ne", "_bad_dims")
 
-    # Input finiteness check on all 2*n_obs doubles
+    # 2) Input finiteness check FIRST: offset 48 + all 2*n_obs doubles -> 22
+    a.add_imm(0, 19, 48); a.movz(1, 1); a.bl("_check_finite")
+    a.cbnz(0, "_bad_nonfin_in")
     a.add_imm(0, 19, 64)
     a.ldr_x(1, 27, S_N_OBS); a.lsl_imm(1, 1, 1)
     a.bl("_check_finite")
     a.cbnz(0, "_bad_nonfin_in")
 
-    # Domain check: ln_in > 0.0, exp_in in [-745.1332191019412, 709.782712893384]
+    # 3) Domain checks AFTER finiteness: offset 48 must be 0, ln_in > 0, exp_in in [-745.1332.., 709.7827..] -> 23
+    a.ldr_x(0, 19, 48); a.cbnz(0, "_bad_domain")
     a.ldr_x(1, 27, S_N_OBS)
     a.add_imm(2, 19, 64)               # ln_in
     a.add_reg(3, 2, 1, lsl=3)          # exp_in
@@ -2425,21 +2478,20 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.add_imm(6, 6, 1); a.b("_mp_dom_loop")
     a.label("_mp_dom_ok")
 
-    # Allocate output buffer (64 + 16*n_obs) and pre-touch
+    # Allocate output buffer (64 + 16*n_obs) and page pre-touch (matched with C)
     a.ldr_x(0, 27, S_N_OBS); a.lsl_imm(0, 0, 4); a.add_imm(0, 0, 64)
     a.str_x(0, 27, S_OUT_TOTAL)
     a.add_imm(1, 0, 4095); a.mov_imm64(2, ~4095); a.and_reg(1, 1, 2)
+    a.mov_reg(21, 1)
     a.movz(0, 0); a.movz(2, PROT_RW); a.movz(3, MAP_PRIV_ANON)
     a.mov_imm64(4, -1); a.movz(5, 0)
     a.movz(16, SYS_MMAP); a.svc(0x80)
     a.b_cond("cs", "_write_err")
     a.str_x(0, 27, S_OUT_BUF)
-    # Zero/pre-touch output buffer
-    a.ldr_x(1, 27, S_OUT_TOTAL); a.lsr_imm(1, 1, 3)
-    a.mov_reg(2, 0)
+    a.mov_reg(2, 0); a.mov_reg(3, 21)
     a.label("_mp_touch")
-    a.cbz(1, "_mp_touch_done")
-    a.str_x(XZR, 2, 0); a.add_imm(2, 2, 8); a.sub_imm(1, 1, 1)
+    a.cbz(3, "_mp_touch_done")
+    a.str_x(XZR, 2, 0); a.add_imm(2, 2, 1, sh12=1); a.sub_imm(3, 3, 1, sh12=1)
     a.b("_mp_touch")
     a.label("_mp_touch_done")
 
@@ -2525,31 +2577,36 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldr_x(1, 27, S_N_GRID); a.cmp_reg(0, 1); a.b_cond("hi", "_bad_dims")
     a.str_x(0, 27, S_N_STARTS)
 
-    # Check ewma_lambda finiteness & (0.5, 0.999) + rng_seed != 0
+    # 1) Verify exact payload size -> 21 (BEFORE finiteness/domain checks!)
+    # n_in_d = n_obs*(1+n_assets) + 4 + n_ss_obs*4 + n_grid*8 + (flags==1 ? n_obs : 0)
+    a.ldr_x(0, 27, S_N_ASSETS); a.add_imm(0, 0, 1)
+    a.ldr_x(1, 27, S_N_OBS); a.mul(2, 0, 1)        # n_obs*(1+n_assets)
+    a.add_imm(2, 2, 4)
+    a.ldr_x(3, 27, S_N_SS_OBS); a.add_reg(2, 2, 3, lsl=2)  # + n_ss_obs*4 (n_prices!)
+    a.mov_reg(21, 2)                               # x21 = n_prices
+    a.ldr_x(4, 27, S_N_GRID); a.add_reg(2, 2, 4, lsl=3)    # + n_grid*8
+    a.ldr_x(5, 27, S_FLAGS)
+    a.cbz(5, "_m1_no_seg_sz")
+    a.add_reg(2, 2, 1)                             # + n_obs for seg_ids
+    a.label("_m1_no_seg_sz")
+    a.mov_reg(22, 2)                               # x22 = n_in_d
+    a.lsl_imm(3, 2, 3); a.add_imm(3, 3, 64)
+    a.ldr_x(4, 27, S_IN_SIZE)
+    a.cmp_reg(3, 4); a.b_cond("ne", "_bad_dims")
+
+    # 2) Finiteness sweep FIRST (ewma_lambda + all payload doubles) -> 22
     a.add_imm(0, 19, 48); a.movz(1, 1); a.bl("_check_finite")
     a.cbnz(0, "_bad_nonfin_in")
+    a.add_imm(0, 19, 64); a.mov_reg(1, 22); a.bl("_check_finite")
+    a.cbnz(0, "_bad_nonfin_in")
+
+    # 3) Domain checks AFTER finiteness -> 23
     a.ldr_d(0, 19, 48)
     a.ldr_d(1, 28, C_LAM_LO); a.fcmp_d(0, 1); a.b_cond("le", "_bad_domain")
     a.ldr_d(1, 28, C_LAM_HI); a.fcmp_d(0, 1); a.b_cond("ge", "_bad_domain")
     a.str_d(0, 27, S_LAMBDA)
     a.ldr_x(0, 19, 56); a.cbz(0, "_bad_domain")
     a.str_x(0, 27, S_RNG)
-
-    # Verify exact payload size: n_in_d = n_obs*(1+n_assets) + 4 + n_ss_obs*4 + n_grid*8
-    a.ldr_x(0, 27, S_N_ASSETS); a.add_imm(0, 0, 1)
-    a.ldr_x(1, 27, S_N_OBS); a.mul(2, 0, 1)        # n_obs*(1+n_assets)
-    a.add_imm(2, 2, 4)
-    a.ldr_x(3, 27, S_N_SS_OBS); a.add_reg(2, 2, 3, lsl=2)  # + n_ss_obs*4 (n_prices!)
-    a.mov_reg(21, 2)                               # x21 = n_prices
-    a.ldr_x(4, 27, S_N_GRID); a.add_reg(2, 2, 4, lsl=3)    # + n_grid*8 (n_in_d)
-    a.mov_reg(22, 2)                               # x22 = n_in_d
-    a.lsl_imm(3, 2, 3); a.add_imm(3, 3, 64)
-    a.ldr_x(4, 27, S_IN_SIZE)
-    a.cmp_reg(3, 4); a.b_cond("ne", "_bad_dims")
-
-    # Check ALL input doubles finite
-    a.add_imm(0, 19, 64); a.mov_reg(1, 22); a.bl("_check_finite")
-    a.cbnz(0, "_bad_nonfin_in")
 
     # Check ALL prices & maturities > 0.0 (April 20, 2020 negative WTI fails closed here!)
     a.add_imm(0, 19, 64); a.mov_reg(1, 21)
@@ -2566,6 +2623,10 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldr_x(10, 27, S_N_ASSETS); a.mul(10, 10, 9); a.add_reg(8, 8, 10, lsl=3); a.str_x(8, 27, S_SS_MATS)
     a.add_imm(8, 8, 32); a.str_x(8, 27, S_SS_FUT)
     a.ldr_x(11, 27, S_N_SS_OBS); a.add_reg(8, 8, 11, lsl=5); a.str_x(8, 27, S_SS_GRID)
+    a.ldr_x(12, 27, S_N_GRID); a.add_reg(8, 8, 12, lsl=6)
+    a.ldr_x(13, 27, S_FLAGS); a.cmp_imm(13, 0)
+    a.csel(8, 8, XZR, "ne")
+    a.str_x(8, 27, S_SEG_IDS)
 
     # Check ss_grid_params domain: th[0]>0, th[1]>0, th[4]>0, th[7]>0, -0.999 < th[5] < 0.999
     a.ldr_x(0, 27, S_SS_GRID); a.ldr_x(1, 27, S_N_GRID)
@@ -2580,7 +2641,32 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.add_imm(0, 0, 64); a.sub_imm(1, 1, 1); a.b("_chk_grid_loop")
     a.label("_chk_grid_done")
 
-    # Allocate output buffer & pre-touch
+    # If flags == 1, verify seg_ids is monotonically non-decreasing and nv21 >= 274
+    a.ldr_x(8, 27, S_SEG_IDS); a.cbz(8, "_chk_seg_done")
+    a.ldr_x(9, 27, S_N_OBS)
+    a.movz(10, 1)
+    a.label("_chk_seg_mono")
+    a.cmp_reg(10, 9); a.b_cond("hs", "_chk_seg_nv21")
+    a.ldr_d_reg(0, 8, 10)
+    a.sub_imm(11, 10, 1); a.ldr_d_reg(1, 8, 11)
+    a.fcmp_d(0, 1); a.b_cond("lt", "_bad_domain")
+    a.add_imm(10, 10, 1); a.b("_chk_seg_mono")
+    a.label("_chk_seg_nv21")
+    a.sub_imm(11, 9, 21)               # n_obs - 21
+    a.movz(10, 0); a.movz(12, 0)       # i = 0, nv21 = 0
+    a.label("_chk_seg_cnt")
+    a.cmp_reg(10, 11); a.b_cond("hs", "_chk_seg_cnt_end")
+    a.add_imm(13, 10, 21)
+    a.ldr_d_reg(0, 8, 10); a.ldr_d_reg(1, 8, 13)
+    a.fcmp_d(0, 1); a.b_cond("ne", "_chk_seg_cnt_next")
+    a.add_imm(12, 12, 1)
+    a.label("_chk_seg_cnt_next")
+    a.add_imm(10, 10, 1); a.b("_chk_seg_cnt")
+    a.label("_chk_seg_cnt_end")
+    a.cmp_imm(12, 274); a.b_cond("lo", "_bad_domain")
+    a.label("_chk_seg_done")
+
+    # Allocate output buffer & symmetric 4KB page pre-touch (matched with C)
     # n_out_d = n_assets*3*36 + 24 + n_grid + 2*n_ss_obs + n_assets*n_obs
     a.ldr_x(0, 27, S_N_ASSETS)
     a.movz(1, 3 * CH_REC_DOUBLES); a.mul(2, 0, 1)      # n_ch_out
@@ -2593,16 +2679,17 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.str_x(2, 27, S_OUT_TOTAL)
 
     a.add_imm(1, 2, 4095); a.mov_imm64(3, ~4095); a.and_reg(1, 1, 3)
+    a.mov_reg(21, 1)
     a.movz(0, 0); a.movz(2, PROT_RW); a.movz(3, MAP_PRIV_ANON)
     a.mov_imm64(4, -1); a.movz(5, 0)
     a.movz(16, SYS_MMAP); a.svc(0x80)
     a.b_cond("cs", "_write_err")
     a.str_x(0, 27, S_OUT_BUF)
-    # Pre-touch output buffer
-    a.ldr_x(1, 27, S_OUT_TOTAL); a.lsr_imm(1, 1, 3); a.mov_reg(2, 0)
+    a.mov_reg(2, 0); a.mov_reg(3, 21)
     a.label("_touch_out")
-    a.cbz(1, "_touch_out_done")
-    a.str_x(XZR, 2, 0); a.add_imm(2, 2, 8); a.sub_imm(1, 1, 1); a.b("_touch_out")
+    a.cbz(3, "_touch_out_done")
+    a.str_x(XZR, 2, 0); a.add_imm(2, 2, 1, sh12=1); a.sub_imm(3, 3, 1, sh12=1)
+    a.b("_touch_out")
     a.label("_touch_out_done")
 
     # Partition output pointers
@@ -2614,18 +2701,22 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldr_x(10, 27, S_N_SS_OBS); a.add_reg(8, 8, 10, lsl=3); a.str_x(8, 27, S_XI_FILT)
     a.add_reg(8, 8, 10, lsl=3); a.str_x(8, 27, S_EWMA_P)
 
-    # Allocate & pre-touch scratch workspace (matching C)
-    # Compute generous safe size: 12*n_obs*8 + 2*n_boot*8 + n_boot*n_obs*4 + 4*n_ss_obs*8 + 65536
-    # Wait: max_blocks = (n_obs + block_len - 1) / block_len
+    # Exact scratch workspace allocation (identical to C, handles N=300, B=8192 safely!)
+    # work_doubles = 5*n_obs + 2*(n_obs+128) + max(n_obs,n_boot) + 2*n_boot + 4*n_ss_obs
+    # work_bytes   = work_doubles*8 + n_obs*8 + n_boot*max_blocks*4 + 4096
     a.ldr_x(0, 27, S_N_OBS); a.ldr_x(1, 27, S_BLOCK_LEN)
-    a.add_reg(2, 0, 1); a.sub_imm(2, 2, 1); a.udiv(2, 2, 1)     # max_blocks
-    a.ldr_x(3, 27, S_N_BOOT); a.mul(4, 3, 2); a.lsl_imm(4, 4, 2)  # starts bytes
-    a.movz(5, 16); a.mul(6, 0, 5); a.lsl_imm(6, 6, 3); a.add_reg(4, 4, 6)
-    a.add_reg(4, 4, 3, lsl=4)                                   # 2*n_boot*8
-    a.ldr_x(6, 27, S_N_SS_OBS); a.add_reg(4, 4, 6, lsl=5)       # 4*n_ss_obs*8
-    a.mov_imm64(6, 65536); a.add_reg(4, 4, 6)
+    a.add_reg(2, 0, 1); a.sub_imm(2, 2, 1); a.udiv(2, 2, 1)        # max_blocks
+    a.ldr_x(3, 27, S_N_BOOT)
+    a.mul(4, 3, 2); a.lsl_imm(4, 4, 2)                             # b_starts bytes
+    a.movz(5, 8); a.mul(6, 0, 5); a.add_imm(6, 6, 256)             # 8*n_obs + 256 (5*n_obs + 2*(n_obs+128) + orig_i)
+    a.cmp_reg(0, 3); a.csel(7, 0, 3, "hs")                         # sort_len = max(n_obs, n_boot)
+    a.add_reg(6, 6, 7)
+    a.add_reg(6, 6, 3, lsl=1)                                      # + 2*n_boot
+    a.ldr_x(7, 27, S_N_SS_OBS); a.add_reg(6, 6, 7, lsl=2)          # + 4*n_ss_obs
+    a.add_reg(4, 4, 6, lsl=3)                                      # * 8 bytes
+    a.add_imm(4, 4, 1, sh12=1)                                     # + 4096
     a.add_imm(1, 4, 4095); a.mov_imm64(6, ~4095); a.and_reg(1, 1, 6)
-    a.mov_reg(21, 1)                                            # map_work_sz
+    a.mov_reg(21, 1)                                               # map_work_sz
     a.movz(0, 0); a.movz(2, PROT_RW); a.movz(3, MAP_PRIV_ANON)
     a.mov_imm64(4, -1); a.movz(5, 0)
     a.movz(16, SYS_MMAP); a.svc(0x80)
@@ -2657,6 +2748,7 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.str_x(8, 27, S_BOOT_H);  a.add_reg(8, 8, 11, lsl=3)
     a.ldr_x(12, 27, S_N_SS_OBS)
     a.str_x(8, 27, S_Y_MAT);   a.add_reg(8, 8, 12, lsl=5)
+    a.str_x(8, 27, S_ORIG_I);  a.add_reg(8, 8, 9, lsl=3)
     a.str_x(8, 27, S_B_STARTS)
 
     # ==================== START TIMED COMPUTE REGION ====================
@@ -2698,19 +2790,15 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldr_d_reg(0, 19, 22); a.bl("_ln_d"); a.str_d_reg(0, 20, 22)
     a.label("_logs_done")
 
-    # Cointegrating level regression s_t = alpha + gamma * f_t (full & 60% train)
+    # Full-sample cointegrating level regression s_t = alpha + gamma * f_t
     a.ldr_x(19, 27, S_LOG_F); a.ldr_x(20, 27, S_LOG_S); a.ldr_x(21, 27, S_N_OBS)
-    a.movz(8, 6); a.mul(22, 21, 8); a.movz(8, 10); a.udiv(22, 22, 8)  # split_lvl
-    for d in range(8):
-        a.ldr_d(d, 28, C_ZERO)   # d0..d3 = full (f,s,ff,fs), d4..d7 = train
+    for d in range(4):
+        a.ldr_d(d, 28, C_ZERO)   # d0..d3 = full (f,s,ff,fs)
     a.movz(8, 0)
     a.label("_coint_loop")
     a.cmp_reg(8, 21); a.b_cond("hs", "_coint_done")
     a.ldr_d_reg(16, 19, 8); a.ldr_d_reg(17, 20, 8)
     a.fadd_d(0, 0, 16); a.fadd_d(1, 1, 17); a.fmadd_d(2, 16, 16, 2); a.fmadd_d(3, 16, 17, 3)
-    a.cmp_reg(8, 22); a.b_cond("hs", "_coint_next")
-    a.fadd_d(4, 4, 16); a.fadd_d(5, 5, 17); a.fmadd_d(6, 16, 16, 6); a.fmadd_d(7, 16, 17, 7)
-    a.label("_coint_next")
     a.add_imm(8, 8, 1); a.b("_coint_loop")
     a.label("_coint_done")
     a.ucvtf_d_x(18, 21)
@@ -2720,14 +2808,6 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.fdiv_d(20, 20, 21)                           # ecm_gamma
     a.fmsub_d(21, 20, 16, 17)                      # ecm_alpha
     a.str_d(21, 27, S_ECM_ALP); a.str_d(20, 27, S_ECM_GAM)
-
-    a.ucvtf_d_x(18, 22)
-    a.fdiv_d(16, 4, 18); a.fdiv_d(17, 5, 18)
-    a.fmul_d(19, 18, 16); a.fmsub_d(20, 19, 17, 7)
-    a.fmsub_d(21, 19, 16, 6)
-    a.fdiv_d(20, 20, 21)
-    a.fmsub_d(21, 20, 16, 17)
-    a.str_d(21, 27, S_ALP_TR); a.str_d(20, 27, S_GAM_TR)
 
     # Horizon loop hi = 0, 1, 2 -> h = 1, 5, 21
     a.str_x(XZR, 27, S_HI_IDX)
@@ -2739,38 +2819,96 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.cmp_imm(0, 2); a.movz(2, 21); a.csel(1, 2, 1, "eq")
     a.str_x(1, 27, S_H_VAL)
 
-    # Compute n_ret, split, n_oos, rec_ptr
-    a.ldr_x(2, 27, S_N_OBS); a.sub_reg(3, 2, 1); a.str_x(3, 27, S_N_RET)
-    a.movz(4, 6); a.mul(5, 3, 4); a.movz(4, 10); a.udiv(5, 5, 4); a.str_x(5, 27, S_SPLIT)
-    a.sub_reg(6, 3, 5); a.str_x(6, 27, S_N_OOS)
-
     a.ldr_x(7, 27, S_ASSET_A); a.movz(8, 3); a.madd(7, 7, 8, 0)
     a.movz(8, CH_REC_DOUBLES * 8); a.mul(7, 7, 8)
     a.ldr_x(8, 27, S_CH_OUT); a.add_reg(7, 8, 7); a.str_x(7, 27, S_REC_PTR)
 
-    # Fill ds_wrap, df_wrap + circular wrap tail
+    # Compact valid non-gap returns into ds_wrap, df_wrap, orig_i
     a.ldr_x(19, 27, S_LOG_S); a.ldr_x(20, 27, S_LOG_F)
     a.ldr_x(21, 27, S_DS_WRAP); a.ldr_x(22, 27, S_DF_WRAP)
-    a.ldr_x(23, 27, S_N_RET); a.ldr_x(24, 27, S_H_VAL)
-    a.movz(8, 0)
+    a.ldr_x(23, 27, S_ORIG_I); a.ldr_x(24, 27, S_H_VAL)
+    a.ldr_x(25, 27, S_N_OBS); a.sub_reg(25, 25, 24)    # x25 = n_raw = n_obs - h
+    a.ldr_x(26, 27, S_SEG_IDS)                         # 0 if flags==0 else seg_ids ptr
+    a.movz(8, 0)                                       # i = 0
+    a.movz(9, 0)                                       # n_ret = 0
     a.label("_ret_loop")
-    a.cmp_reg(8, 23); a.b_cond("hs", "_ret_wrap")
-    a.add_reg(9, 8, 24)
-    a.ldr_d_reg(0, 19, 9); a.ldr_d_reg(1, 19, 8); a.fsub_d(0, 0, 1); a.str_d_reg(0, 21, 8)
-    a.ldr_d_reg(0, 20, 9); a.ldr_d_reg(1, 20, 8); a.fsub_d(0, 0, 1); a.str_d_reg(0, 22, 8)
+    a.cmp_reg(8, 25); a.b_cond("hs", "_ret_compact_done")
+    a.add_reg(10, 8, 24)                               # i + h
+    a.cbz(26, "_ret_take")
+    a.ldr_d_reg(0, 26, 8); a.ldr_d_reg(1, 26, 10)
+    a.fcmp_d(0, 1); a.b_cond("ne", "_ret_skip")
+    a.label("_ret_take")
+    a.ldr_d_reg(0, 19, 10); a.ldr_d_reg(1, 19, 8); a.fsub_d(0, 0, 1); a.str_d_reg(0, 21, 9)
+    a.ldr_d_reg(0, 20, 10); a.ldr_d_reg(1, 20, 8); a.fsub_d(0, 0, 1); a.str_d_reg(0, 22, 9)
+    a.str_x_reg(8, 23, 9)                              # orig_i[n_ret] = i
+    a.add_imm(9, 9, 1)
+    a.label("_ret_skip")
     a.add_imm(8, 8, 1); a.b("_ret_loop")
-    a.label("_ret_wrap")
+
+    a.label("_ret_compact_done")
+    a.str_x(9, 27, S_N_RET)
+    # Circular wrap tail (block_len <= 64 < n_ret)
     a.ldr_x(25, 27, S_BLOCK_LEN); a.movz(8, 0)
     a.label("_ret_wrap_loop")
     a.cmp_reg(8, 25); a.b_cond("hs", "_ret_done")
-    a.add_reg(9, 23, 8)
-    a.ldr_d_reg(0, 21, 8); a.str_d_reg(0, 21, 9)
-    a.ldr_d_reg(0, 22, 8); a.str_d_reg(0, 22, 9)
+    a.add_reg(10, 9, 8)
+    a.ldr_d_reg(0, 21, 8); a.str_d_reg(0, 21, 10)
+    a.ldr_d_reg(0, 22, 8); a.str_d_reg(0, 22, 10)
     a.add_imm(8, 8, 1); a.b("_ret_wrap_loop")
     a.label("_ret_done")
 
-    # 1. OLS full & train
-    a.ldr_x(24, 27, S_SPLIT)
+    # Compute strict causal warm_idx, split, oos_start, n_oos, oos_init_day, n_train
+    # x9 = n_ret, x23 = orig_i, x24 = h
+    a.ldr_x(11, 23, 251 * 8); a.add_reg(11, 11, 24)    # min_init_day = orig_i[251] + h
+    a.movz(12, 252)                                    # warm_idx = 252
+    a.label("_warm_idx_loop")
+    a.cmp_reg(12, 9); a.b_cond("hs", "_warm_idx_done")
+    a.ldr_x_reg(13, 23, 12)
+    a.cmp_reg(13, 11); a.b_cond("hs", "_warm_idx_done")
+    a.add_imm(12, 12, 1); a.b("_warm_idx_loop")
+    a.label("_warm_idx_done")
+    a.str_x(12, 27, S_WARM_IDX)
+
+    a.movz(13, 6); a.mul(13, 9, 13); a.movz(14, 10); a.udiv(13, 13, 14)  # split
+    a.str_x(13, 27, S_SPLIT)
+    a.cmp_reg(13, 12); a.csel(14, 13, 12, "hi")        # oos_start = max(split, warm_idx)
+    a.str_x(14, 27, S_OOS_START)
+    a.sub_reg(15, 9, 14); a.str_x(15, 27, S_N_OOS)     # n_oos = n_ret - oos_start
+    a.ldr_x_reg(15, 23, 14); a.str_x(15, 27, S_OOS_DAY)  # oos_init_day = orig_i[oos_start]
+
+    # n_train: count j < oos_start with orig_i[j] + h <= oos_init_day (ZERO overlap!)
+    a.movz(8, 0)
+    a.label("_ntrain_loop")
+    a.cmp_reg(8, 14); a.b_cond("hs", "_ntrain_done")
+    a.ldr_x_reg(10, 23, 8); a.add_reg(10, 10, 24)
+    a.cmp_reg(10, 15); a.b_cond("hi", "_ntrain_done")
+    a.add_imm(8, 8, 1); a.b("_ntrain_loop")
+    a.label("_ntrain_done")
+    a.str_x(8, 27, S_N_TRAIN)
+
+    # Training cointegrating level regression strictly on t = 0 .. oos_init_day - 1
+    a.ldr_x(19, 27, S_LOG_F); a.ldr_x(20, 27, S_LOG_S)
+    a.ldr_x(15, 27, S_OOS_DAY)
+    for d in range(4):
+        a.ldr_d(d, 28, C_ZERO)
+    a.movz(8, 0)
+    a.label("_coint_tr_loop")
+    a.cmp_reg(8, 15); a.b_cond("hs", "_coint_tr_done")
+    a.ldr_d_reg(16, 19, 8); a.ldr_d_reg(17, 20, 8)
+    a.fadd_d(0, 0, 16); a.fadd_d(1, 1, 17); a.fmadd_d(2, 16, 16, 2); a.fmadd_d(3, 16, 17, 3)
+    a.add_imm(8, 8, 1); a.b("_coint_tr_loop")
+    a.label("_coint_tr_done")
+    a.ucvtf_d_x(18, 15)
+    a.fdiv_d(16, 0, 18); a.fdiv_d(17, 1, 18)
+    a.fmul_d(19, 18, 16); a.fmsub_d(20, 19, 17, 3)
+    a.fmsub_d(21, 19, 16, 2)
+    a.fdiv_d(20, 20, 21)                           # gam_tr
+    a.fmsub_d(21, 20, 16, 17)                      # alp_tr
+    a.str_d(21, 27, S_ALP_TR); a.str_d(20, 27, S_GAM_TR)
+
+    # 1. OLS full & non-overlapping train (x21=ds_wrap, x22=df_wrap, x23=n_ret, x24=n_train)
+    a.ldr_x(21, 27, S_DS_WRAP); a.ldr_x(22, 27, S_DF_WRAP)
+    a.ldr_x(23, 27, S_N_RET);   a.ldr_x(24, 27, S_N_TRAIN)
     for d in (0, 1, 2, 3, 4, 5, 6, 7, 16):
         a.ldr_d(d, 28, C_ZERO)  # d0..4=full(s,f,ss,ff,sf), d5..7,16=train(s,f,ff,sf)
     a.movz(8, 0)
@@ -2803,15 +2941,17 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.fdiv_d(16, 16, 19); a.fmsub_d(16, 5, 6, 16)  # vsf_tr
     a.fdiv_d(17, 16, 7); a.str_d(17, 27, S_BETA_OTR)
 
-    # 2. ECM (full & train)
+    # 2. ECM (full & non-overlapping train, indexing log_s[orig_i[i]], log_f[orig_i[i]])
     a.ldr_x(19, 27, S_LOG_S); a.ldr_x(20, 27, S_LOG_F)
+    a.ldr_x(25, 27, S_ORIG_I)
     a.ldr_d(8, 27, S_ECM_ALP); a.ldr_d(9, 27, S_ECM_GAM)
     a.ldr_d(10, 27, S_ALP_TR); a.ldr_d(11, 27, S_GAM_TR)
     a.ldr_d(0, 28, C_ZERO); a.ldr_d(1, 28, C_ZERO)  # mz, mz_t
     a.movz(8, 0)
     a.label("_ecm_mz_loop")
     a.cmp_reg(8, 23); a.b_cond("hs", "_ecm_mz_done")
-    a.ldr_d_reg(2, 19, 8); a.ldr_d_reg(3, 20, 8)
+    a.ldr_x_reg(10, 25, 8)
+    a.ldr_d_reg(2, 19, 10); a.ldr_d_reg(3, 20, 10)
     a.fsub_d(4, 2, 8); a.fmsub_d(4, 9, 3, 4); a.fadd_d(0, 0, 4)
     a.cmp_reg(8, 24); a.b_cond("hs", "_ecm_mz_next")
     a.fsub_d(5, 2, 10); a.fmsub_d(5, 11, 3, 5); a.fadd_d(1, 1, 5)
@@ -2829,8 +2969,9 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.movz(8, 0)
     a.label("_ecm_cov_loop")
     a.cmp_reg(8, 23); a.b_cond("hs", "_ecm_cov_done")
+    a.ldr_x_reg(10, 25, 8)
     a.ldr_d_reg(5, 22, 8); a.ldr_d_reg(6, 21, 8)    # df, ds
-    a.ldr_d_reg(7, 19, 8); a.ldr_d_reg(23, 20, 8)   # log_s[i], log_f[i]
+    a.ldr_d_reg(7, 19, 10); a.ldr_d_reg(23, 20, 10) # log_s[orig_i], log_f[orig_i]
     a.fsub_d(24, 5, 14); a.fsub_d(25, 6, 15)        # dfc, dsc
     a.fsub_d(26, 7, 8); a.fmsub_d(26, 9, 23, 26); a.fsub_d(26, 26, 12)  # zc
     a.fmadd_d(0, 24, 24, 0); a.fmadd_d(1, 26, 26, 1); a.fmadd_d(2, 24, 26, 2)
@@ -2858,9 +2999,10 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.movz(8, 0)
     a.label("_ecm_sse_loop")
     a.cmp_reg(8, 23); a.b_cond("hs", "_ecm_sse_done")
+    a.ldr_x_reg(10, 25, 8)
     a.ldr_d_reg(1, 21, 8); a.fsub_d(1, 1, 15)       # dsc
     a.ldr_d_reg(2, 22, 8); a.fsub_d(2, 2, 14)       # dfc
-    a.ldr_d_reg(3, 19, 8); a.ldr_d_reg(4, 20, 8)
+    a.ldr_d_reg(3, 19, 10); a.ldr_d_reg(4, 20, 10)
     a.fsub_d(3, 3, 8); a.fmsub_d(3, 9, 4, 3); a.fsub_d(3, 3, 12)
     a.fmsub_d(1, 6, 2, 1); a.fmsub_d(1, 7, 3, 1)    # res
     a.fmadd_d(0, 1, 1, 0)
@@ -2870,8 +3012,8 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldr_d(2, 27, S_VSS_ALL); a.fdiv_d(0, 0, 2)
     a.ldr_d(3, 28, C_ONE); a.fsub_d(0, 3, 0); a.str_d(0, 27, S_HE_ECM_IS)
 
-    # 3. OOS evaluation: Unhedged, OLS, ECM, Rolling-252d, DCC-EWMA
-    # Warm-up window W = 252
+    # 3. Strict Causal OOS evaluation: Unhedged, OLS, ECM, Rolling-252d, RiskMetrics EWMA
+    # Warm-up window W = 252 (returns 0..251)
     a.ldr_d(0, 28, C_ZERO); a.ldr_d(1, 28, C_ZERO)  # w_s, w_f
     a.ldr_d(2, 28, C_ZERO); a.ldr_d(3, 28, C_ZERO)  # w_ff, w_sf
     a.movz(8, 0)
@@ -2890,22 +3032,18 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldr_d(9, 28, C_EPS12)
     a.fcmp_d(7, 9); a.fcsel_d(7, 9, 7, "lt")
 
-    # If hi == 0: fill ewma_path[a*n_obs + 0..W+h-1] = sig_sf / sig_ff
+    # If hi == 0: initialize ewma_path[a*n_obs + 0..n_obs-1] = b0 = sig_sf / sig_ff
     a.ldr_x(9, 27, S_HI_IDX); a.cbnz(9, "_ewma_init_skip")
     a.fdiv_d(10, 8, 7)
     a.ldr_x(10, 27, S_ASSET_A); a.ldr_x(11, 27, S_N_OBS); a.mul(10, 10, 11)
     a.ldr_x(12, 27, S_EWMA_P); a.add_reg(12, 12, 10, lsl=3)
-    a.ldr_x(13, 27, S_H_VAL); a.add_imm(13, 13, 252)
-    a.cmp_reg(13, 11); a.csel(13, 11, 13, "hi")
     a.movz(14, 0)
     a.label("_ewma_fill_w")
-    a.cmp_reg(14, 13); a.b_cond("hs", "_ewma_init_skip")
+    a.cmp_reg(14, 11); a.b_cond("hs", "_ewma_init_skip")
     a.str_d_reg(10, 12, 14); a.add_imm(14, 14, 1); a.b("_ewma_fill_w")
     a.label("_ewma_init_skip")
 
-    # OOS accumulators in d16..d30:
-    # d16,17=sum_u,u2 | d18,19=sum_o,o2 | d20,21=sum_ec,ec2
-    # d22,23=sum_rl,rl2 | d24,25=sum_ew,ew2 | d26,27=br_sum,br2 | d28,29=be_sum,be2 | d30=be_last
+    # OOS accumulators in d16..d30
     for d in range(16, 31):
         a.ldr_d(d, 28, C_ZERO)
     a.ldr_d(10, 27, S_LAMBDA)                       # d10 = lam
@@ -2920,12 +3058,39 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.label("_oos_ep_ready")
 
     a.ldr_x(20, 27, S_R_UNH)
+    a.ldr_x(24, 27, S_OOS_START)
     a.ldr_x(25, 27, S_R_OLS)
     a.ldr_x(26, 27, S_R_EWMA)
-    a.movz(8, 252)                                  # i = W
+    a.ldr_x(13, 27, S_H_VAL)                        # x13 = h
+    a.ldr_x(14, 27, S_ORIG_I)                       # x14 = orig_i
+    a.movz(15, 252)                                 # x15 = upd = W
+    a.ldr_x(8, 27, S_WARM_IDX)                      # x8  = v = warm_idx
+
     a.label("_oos_loop")
     a.cmp_reg(8, 23); a.b_cond("hs", "_oos_done")
-    # b_roll (d14), b_ewma (d15)
+    a.ldr_x_reg(10, 14, 8)                          # x10 = cur_day = orig_i[v]
+
+    # Incorporate ONLY returns u with orig_i[u] + h <= cur_day (strict zero look-ahead!)
+    a.label("_oos_upd_loop")
+    a.cmp_reg(15, 8); a.b_cond("hs", "_oos_upd_done")
+    a.ldr_x_reg(11, 14, 15); a.add_reg(11, 11, 13)  # orig_i[upd] + h
+    a.cmp_reg(11, 10); a.b_cond("hi", "_oos_upd_done")
+    a.ldr_d_reg(4, 21, 15); a.ldr_d_reg(5, 22, 15)  # ds_new, df_new
+    a.sub_imm(12, 15, 252)
+    a.ldr_d_reg(14, 21, 12); a.ldr_d_reg(15, 22, 12) # ds_old, df_old
+    a.fadd_d(0, 0, 4); a.fsub_d(0, 0, 14)
+    a.fadd_d(1, 1, 5); a.fsub_d(1, 1, 15)
+    a.fmadd_d(2, 5, 5, 2); a.fmsub_d(2, 15, 15, 2)
+    a.fmadd_d(3, 4, 5, 3); a.fmsub_d(3, 14, 15, 3)
+    a.fmul_d(7, 7, 10); a.fmul_d(14, 5, 5); a.fmadd_d(7, 11, 14, 7)
+    a.fmul_d(8, 8, 10); a.fmul_d(14, 4, 5); a.fmadd_d(8, 11, 14, 8)
+    a.ldr_d(14, 28, C_EPS12)
+    a.fcmp_d(7, 14); a.fcsel_d(7, 14, 7, "lt")
+    a.add_imm(15, 15, 1)
+    a.b("_oos_upd_loop")
+
+    a.label("_oos_upd_done")
+    # b_roll (d14), b_ewma (d15) from strictly causal state
     a.fdiv_d(4, 0, 6); a.fdiv_d(5, 1, 6)
     a.fdiv_d(14, 3, 6); a.fmsub_d(14, 4, 5, 14)
     a.fdiv_d(15, 2, 6); a.fmsub_d(15, 5, 5, 15)
@@ -2933,13 +3098,12 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.fdiv_d(15, 8, 7)                              # d15 = b_ewma
 
     a.cbz(19, "_oos_no_ep")
-    a.ldr_x(9, 27, S_H_VAL); a.add_reg(9, 8, 9)
-    a.str_d_reg(15, 19, 9)
+    a.str_d_reg(15, 19, 10)                         # ewma_path[a*n_obs + cur_day] = b_ewma
     a.label("_oos_no_ep")
 
+    a.cmp_reg(8, 24); a.b_cond("lo", "_oos_v_next")
+    a.sub_reg(9, 8, 24)                             # oi = v - oos_start
     a.ldr_d_reg(4, 21, 8); a.ldr_d_reg(5, 22, 8)    # d4 = ds, d5 = df
-    a.cmp_reg(8, 24); a.b_cond("lo", "_oos_advance")
-    a.sub_reg(9, 8, 24)                             # oi = i - split
     a.str_d_reg(4, 20, 9)                           # r_unh[oi] = ds
     a.fadd_d(16, 16, 4); a.fmadd_d(17, 4, 4, 17)
     a.fmsub_d(31, 12, 5, 4); a.str_d_reg(31, 25, 9) # ro
@@ -2954,20 +3118,14 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.fadd_d(28, 28, 15); a.fmadd_d(29, 15, 15, 29)
     a.fmov_d(30, 15)
 
-    a.label("_oos_advance")
-    a.sub_imm(9, 8, 252)
-    a.ldr_d_reg(14, 21, 9); a.ldr_d_reg(15, 22, 9)  # ds_old, df_old
-    a.fadd_d(0, 0, 4); a.fsub_d(0, 0, 14)
-    a.fadd_d(1, 1, 5); a.fsub_d(1, 1, 15)
-    a.fmadd_d(2, 5, 5, 2); a.fmsub_d(2, 15, 15, 2)
-    a.fmadd_d(3, 4, 5, 3); a.fmsub_d(3, 14, 15, 3)
-    a.fmul_d(7, 7, 10); a.fmul_d(14, 5, 5); a.fmadd_d(7, 11, 14, 7)
-    a.fmul_d(8, 8, 10); a.fmul_d(14, 4, 5); a.fmadd_d(8, 11, 14, 8)
-    a.ldr_d(14, 28, C_EPS12)
-    a.fcmp_d(7, 14); a.fcsel_d(7, 14, 7, "lt")
+    a.label("_oos_v_next")
     a.add_imm(8, 8, 1); a.b("_oos_loop")
 
     a.label("_oos_done")
+    a.cbz(19, "_oos_ep_last_skip")
+    a.ldr_x(9, 27, S_N_OBS); a.sub_imm(9, 9, 1)
+    a.str_d_reg(30, 19, 9)
+    a.label("_oos_ep_last_skip")
     # Store OOS stats straight into rec = [x27 + S_REC_PTR]
     a.ldr_x(19, 27, S_REC_PTR)
     a.ldr_x(8, 27, S_N_OOS); a.ucvtf_d_x(0, 8)      # d0 = n_oos
@@ -3153,15 +3311,17 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldp_q_off(0, 1, 9, 0);  a.stp_q_off(0, 1, 10, 0)
     a.ldp_q_off(2, 3, 9, 32); a.stp_q_off(2, 3, 10, 32)
 
-    # Step E: Multi-start Nelder-Mead MLE refinement
+    # Step E: Multi-start Nelder-Mead MLE (160 iters, scale=1.0) + 10-round adaptive restarts
     a.movz(22, 0)
     a.label("_mle_s_loop")
     a.ldr_x(19, 27, S_N_STARTS)
-    a.cmp_reg(22, 19); a.b_cond("hs", "_mle_done")
+    a.cmp_reg(22, 19); a.b_cond("hs", "_mle_restarts")
     a.add_imm(11, 27, S_TOP_IDX); a.ldr_x_reg(8, 11, 22)
     a.ldr_x(0, 27, S_Y_MAT); a.ldr_x(1, 27, S_N_SS_OBS); a.ldr_x(2, 27, S_SS_MATS)
     a.ldr_x(3, 27, S_SS_GRID); a.add_reg(3, 3, 8, lsl=6)
     a.add_imm(4, 27, S_CAND_TH)
+    a.movz(5, 160)
+    a.ldr_d(0, 28, C_ONE)
     a.bl("_nelder_mead_ss")            # d0 = cand_ll
     a.ldr_d(1, 27, S_LL_BEST)
     a.fcmp_d(0, 1); a.b_cond("le", "_mle_s_next")
@@ -3171,6 +3331,36 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     a.ldp_q_off(2, 3, 9, 32); a.stp_q_off(2, 3, 10, 32)
     a.label("_mle_s_next")
     a.add_imm(22, 22, 1); a.b("_mle_s_loop")
+
+    # Iterative multi-restart convergence polishing on the winning trajectory (identical to C)
+    a.label("_mle_restarts")
+    a.ldr_d(0, 28, C_RST_INIT); a.str_d(0, 27, S_RST_SCALE)
+    a.movz(22, 0)
+    a.label("_mle_r_loop")
+    a.cmp_imm(22, 10); a.b_cond("hs", "_mle_done")
+    a.ldr_d(0, 27, S_LL_BEST); a.str_d(0, 27, S_PREV_LL)
+    a.ldr_x(0, 27, S_Y_MAT); a.ldr_x(1, 27, S_N_SS_OBS); a.ldr_x(2, 27, S_SS_MATS)
+    a.add_imm(3, 27, S_BEST_TH)
+    a.add_imm(4, 27, S_CAND_TH)
+    a.movz(5, 200)
+    a.ldr_d(0, 27, S_RST_SCALE)
+    a.bl("_nelder_mead_ss")            # d0 = cand_ll
+    a.ldr_d(1, 27, S_LL_BEST)
+    a.fcmp_d(0, 1); a.b_cond("le", "_mle_r_chk")
+    a.str_d(0, 27, S_LL_BEST)
+    a.add_imm(9, 27, S_CAND_TH); a.add_imm(10, 27, S_BEST_TH)
+    a.ldp_q_off(0, 1, 9, 0);  a.stp_q_off(0, 1, 10, 0)
+    a.ldp_q_off(2, 3, 9, 32); a.stp_q_off(2, 3, 10, 32)
+    a.label("_mle_r_chk")
+    a.ldr_d(0, 27, S_LL_BEST); a.ldr_d(1, 27, S_PREV_LL); a.fsub_d(2, 0, 1)  # gain
+    a.ldr_d(3, 27, S_RST_SCALE)
+    a.ldr_d(4, 28, C_RST_GAIN); a.fcmp_d(2, 4); a.b_cond("ge", "_mle_r_scale")
+    a.ldr_d(5, 28, C_RST_MIN);  a.fcmp_d(3, 5); a.b_cond("le", "_mle_done")
+    a.label("_mle_r_scale")
+    a.ldr_d(4, 28, C_RST_DEC);  a.fcmp_d(2, 4); a.b_cond("ge", "_mle_r_next")
+    a.ldr_d(5, 28, C_EXP_C2);   a.fmul_d(3, 3, 5); a.str_d(3, 27, S_RST_SCALE)
+    a.label("_mle_r_next")
+    a.add_imm(22, 22, 1); a.b("_mle_r_loop")
     a.label("_mle_done")
 
     # Step F: Final filtered state path & curve RMSE at MLE
@@ -3273,8 +3463,49 @@ def build_kernel() -> Tuple[bytes, bytes, int]:
     return text_bytes, const_bytes, a.neon_count
 
 
+def build_adhoc_codesig(code_bytes: bytes, ident: str, exec_seg_limit: int) -> bytes:
+    """Emit deterministic Apple Mach-O ad-hoc SHA-256 SuperBlob (reproducible across M1-M5)."""
+    page_size = 4096
+    page_shift = 12
+    code_limit = len(code_bytes)
+    n_code_slots = (code_limit + page_size - 1) // page_size
+    ident_bytes = ident.encode("utf-8") + b"\x00"
+    ident_offset = 88
+    hash_offset = ident_offset + len(ident_bytes)
+    hashes = bytearray()
+    for p in range(n_code_slots):
+        chunk = code_bytes[p * page_size : min((p + 1) * page_size, code_limit)]
+        hashes.extend(hashlib.sha256(chunk).digest())
+    cd_len = hash_offset + len(hashes)
+    cd_hdr = struct.pack(
+        ">IIIIIIIIIBBBBIIIIQQQQ",
+        0xFADE0C02,     # CSMAGIC_CODEDIRECTORY
+        cd_len,
+        0x00020400,     # version 2.4 (execSeg)
+        0x00020002,     # CS_ADHOC | CS_LINKER_SIGNED
+        hash_offset,
+        ident_offset,
+        0,              # nSpecialSlots
+        n_code_slots,
+        code_limit,
+        32,             # hashSize (SHA-256)
+        2,              # hashType (CS_HASHTYPE_SHA256)
+        0,              # platform
+        page_shift,     # log2(4096)
+        0, 0, 0, 0,     # spare2, scatterOffset, teamOffset, spare3
+        0,              # codeLimit64
+        0,              # execSegBase
+        exec_seg_limit, # execSegLimit
+        1,              # execSegFlags (CS_EXECSEG_MAIN_BINARY)
+    )
+    assert len(cd_hdr) == 88
+    cd_blob = cd_hdr + ident_bytes + bytes(hashes)
+    sb_len = 20 + len(cd_blob)
+    return struct.pack(">IIIII", 0xFADE0CC0, sb_len, 1, 0, 20) + cd_blob
+
+
 def emit_macho(text_bytes: bytes, const_bytes: bytes, out_path: Path) -> int:
-    """Emit standalone zero-dylib ARM64 Mach-O binary and ad-hoc codesign it."""
+    """Emit standalone zero-dylib ARM64 Mach-O with deterministic inline SHA-256 LC_CODE_SIGNATURE."""
     PAGE = 0x4000
     VM_BASE = 0x100000000
     text_off = 0x1000
@@ -3283,9 +3514,13 @@ def emit_macho(text_bytes: bytes, const_bytes: bytes, out_path: Path) -> int:
     end_off = const_off + len(const_bytes)
     text_seg_size = ((end_off + PAGE - 1) // PAGE) * PAGE
 
-    # Load commands
+    # Deterministic signature size (depends solely on text_seg_size and identifier)
+    dummy_sig = build_adhoc_codesig(bytes(text_seg_size), "oilhedge_arm64", text_seg_size)
+    sig_size = (len(dummy_sig) + 15) & ~15
+    le_vmsize = ((sig_size + PAGE - 1) // PAGE) * PAGE
+
+    # Load commands (9 total, including inline LC_CODE_SIGNATURE = 0x1D)
     lc_pz = struct.pack("<II16sQQQQIIII", 0x19, 72, b"__PAGEZERO", 0, VM_BASE, 0, 0, 0, 0, 0, 0)
-    # __TEXT segment with 2 sections: __text and __const
     lc_text = struct.pack("<II16sQQQQIIII", 0x19, 72 + 2 * 80, b"__TEXT",
                           VM_BASE, text_seg_size, 0, text_seg_size, 5, 5, 2, 0)
     sec_text = struct.pack("<16s16sQQIIIIIIII", b"__text", b"__TEXT",
@@ -3293,7 +3528,7 @@ def emit_macho(text_bytes: bytes, const_bytes: bytes, out_path: Path) -> int:
     sec_const = struct.pack("<16s16sQQIIIIIIII", b"__const", b"__TEXT",
                             VM_BASE + const_off, len(const_bytes), const_off, 4, 0, 0, 0, 0, 0, 0)
     lc_le = struct.pack("<II16sQQQQIIII", 0x19, 72, b"__LINKEDIT",
-                        VM_BASE + text_seg_size, PAGE, text_seg_size, 0, 1, 1, 0, 0)
+                        VM_BASE + text_seg_size, le_vmsize, text_seg_size, sig_size, 1, 1, 0, 0)
     dylinker_str = b"/usr/lib/dyld\x00"
     dylinker_sz = (12 + len(dylinker_str) + 7) & ~7
     lc_dylinker = struct.pack("<III", 0x0E, dylinker_sz, 12) + dylinker_str.ljust(dylinker_sz - 12, b"\x00")
@@ -3301,9 +3536,10 @@ def emit_macho(text_bytes: bytes, const_bytes: bytes, out_path: Path) -> int:
     lc_bv = struct.pack("<IIIIII", 0x32, 24, 1, 0x000E0000, 0x000E0000, 0)
     lc_sym = struct.pack("<IIIIII", 0x02, 24, 0, 0, 0, 0)
     lc_dsym = struct.pack("<20I", 0x0B, 80, *([0] * 18))
+    lc_cs = struct.pack("<IIII", 0x1D, 16, text_seg_size, sig_size)
 
-    cmds = lc_pz + lc_text + sec_text + sec_const + lc_le + lc_dylinker + lc_main + lc_bv + lc_sym + lc_dsym
-    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 8, len(cmds), 0x00200085, 0)
+    cmds = lc_pz + lc_text + sec_text + sec_const + lc_le + lc_dylinker + lc_main + lc_bv + lc_sym + lc_dsym + lc_cs
+    hdr = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 9, len(cmds), 0x00200085, 0)
     assert len(hdr) + len(cmds) <= text_off
 
     img = bytearray(text_seg_size)
@@ -3312,29 +3548,93 @@ def emit_macho(text_bytes: bytes, const_bytes: bytes, out_path: Path) -> int:
     img[text_off : text_off + len(text_bytes)] = text_bytes
     img[const_off : const_off + len(const_bytes)] = const_bytes
 
+    real_sig = build_adhoc_codesig(bytes(img), "oilhedge_arm64", text_seg_size).ljust(sig_size, b"\x00")
+    full_img = bytes(img) + real_sig
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_bytes(img)
+    out_path.write_bytes(full_img)
     os.chmod(out_path, 0o755)
-    subprocess.check_call(["codesign", "--force", "--sign", "-", str(out_path)],
-                          stderr=subprocess.DEVNULL)
-    return out_path.stat().st_size
+    return len(full_img)
+
+
+def audit_disassembly(dis: str) -> tuple[int, int, int]:
+    """Operand-aware ARM64 disassembly audit: zero x18/w18/udf, valid sp/xzr/wzr,
+    non-overlapping 32-byte stp q stack saves. Returns (total_insns, vec_alu_insns, total_neon_insns)."""
+    if re.search(r"(?<![0-9a-fA-Fx])(?:x18|w18)\b|\budf\b", dis):
+        raise RuntimeError("Disassembly hygiene failure: found x18/w18/udf in otool -tV!")
+
+    total_insns = 0
+    vec_alu_insns = 0
+    total_neon_insns = 0
+    # Track consecutive stp q..., [sp, #off] saves within a prologue to detect <32B overlaps
+    sp_q_offsets: list[int] = []
+    for line in dis.splitlines():
+        m = re.match(r"^[0-9a-fA-F]{16}\s+([a-zA-Z0-9_.]+)(?:\s+(.*))?$", line.strip())
+        if not m:
+            continue
+        total_insns += 1
+        op = m.group(1).lower()
+        args = (m.group(2) or "").strip()
+
+        # Count genuine NEON/SIMD instructions (vector ALU/perm .2d/.16b/.d[ + 128-bit Q load/store)
+        is_vec_alu = (
+            bool(re.search(r"\.(?:2d|16b|4s|2s|8h|4h|8b|1d)\b", op))
+            or ".d[" in args
+            or op == "faddp"
+        )
+        is_q_mem = op in ("ldr", "str", "ldp", "stp") and bool(re.search(r"\bq\d+\b", args))
+        if is_vec_alu:
+            vec_alu_insns += 1
+            total_neon_insns += 1
+        elif is_q_mem:
+            total_neon_insns += 1
+
+        # Operand-aware sp / xzr / wzr legality checks
+        if re.search(r"\bsp\b", args):
+            # SP is only legal as base in load/store [sp...] or as Rn/Rd in add/sub/mov (add sp, #0)
+            if op in ("add", "sub", "mov"):
+                pass
+            elif op in ("ldr", "str", "ldp", "stp", "ldrh", "strh", "ldrb", "strb"):
+                if "[sp" not in args:
+                    raise RuntimeError(f"Illegal SP operand outside base address: {line}")
+            else:
+                raise RuntimeError(f"Unexpected SP operand in instruction: {line}")
+
+        if re.search(r"\b[xw]zr\b", args):
+            # XZR/WZR must never appear as memory base register [xzr...]
+            if re.search(r"\[\s*[xw]zr\b", args):
+                raise RuntimeError(f"Illegal zero-register base address: {line}")
+
+        # Check Q-register pair stack save spacing (must be >= 32 bytes apart!)
+        mq_pre = re.match(r"q\d+,\s*q\d+,\s*\[sp,\s*#-(\d+)\]!", args)
+        mq_off = re.match(r"q\d+,\s*q\d+,\s*\[sp(?:,\s*#(\d+))?\]$", args)
+        if op == "stp" and mq_pre:
+            frame_sz = int(mq_pre.group(1))
+            sp_q_offsets = [0]
+            if frame_sz < 32:
+                raise RuntimeError(f"Q-pair pre-index frame too small ({frame_sz}B): {line}")
+        elif op == "stp" and mq_off and sp_q_offsets:
+            off = int(mq_off.group(1) or "0")
+            for prev in sp_q_offsets:
+                if abs(off - prev) < 32:
+                    raise RuntimeError(f"Overlapping 32-byte stp q stack saves ({prev} vs {off}): {line}")
+            sp_q_offsets.append(off)
+        else:
+            sp_q_offsets = []
+
+    return total_insns, vec_alu_insns, total_neon_insns
 
 
 def main() -> int:
     text_bytes, const_bytes, neon_count = build_kernel()
     total_size = emit_macho(text_bytes, const_bytes, OUT_BIN)
-    print(f"[build_asm] emitted {OUT_BIN.relative_to(REPO_ROOT)}: {total_size} bytes "
-          f"(__text={len(text_bytes)} B, __const={len(const_bytes)} B, NEON insns={neon_count})")
+    sha = hashlib.sha256(OUT_BIN.read_bytes()).hexdigest()
     if total_size > 65536:
         raise RuntimeError(f"Binary size {total_size} exceeds 65,536 B ceiling!")
 
-    # Verify clean disassembly: zero x18/w18 register uses, zero udf
-    import re
     dis = subprocess.check_output(["otool", "-tV", str(OUT_BIN)], text=True)
-    if re.search(r"(?<![0-9a-fA-Fx])(?:x18|w18)\b|\budf\b", dis):
-        raise RuntimeError("Disassembly hygiene failure: found x18/w18/udf in otool -tV!")
+    total_insns, vec_alu, dis_neon = audit_disassembly(dis)
 
-    # Verify zero dylibs & empty nm -u & valid codesign
     ot_l = subprocess.check_output(["otool", "-L", str(OUT_BIN)], text=True).strip().splitlines()
     if len(ot_l) != 1:
         raise RuntimeError(f"Expected zero linked dylibs, got: {ot_l}")
@@ -3342,7 +3642,11 @@ def main() -> int:
     if nm_res.returncode != 0 or nm_res.stdout.strip():
         raise RuntimeError(f"Expected empty nm -u rc=0, got rc={nm_res.returncode} out={nm_res.stdout!r}")
     subprocess.check_call(["codesign", "-vvv", str(OUT_BIN)], stderr=subprocess.DEVNULL)
-    print("[build_asm] OK: <= 65,536 B, otool -L empty, nm -u empty (rc=0), codesign -vvv valid, zero x18/udf")
+    print(f"[build_asm] emitted {OUT_BIN.relative_to(REPO_ROOT)}: {total_size} bytes "
+          f"(sha256={sha}, __text={len(text_bytes)} B, __const={len(const_bytes)} B, "
+          f"insns={total_insns}, NEON={dis_neon} [{vec_alu} vector ALU/perm + {dis_neon - vec_alu} Q-mem, emitter={neon_count}])")
+    print("[build_asm] OK: <= 65,536 B, deterministic inline SHA-256 LC_CODE_SIGNATURE, "
+          "otool -L empty, nm -u empty (rc=0), codesign -vvv valid, operand-aware disassembly clean")
     return 0
 
 
