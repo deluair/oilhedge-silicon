@@ -150,5 +150,42 @@
       "ss_state_max_abs": 1.184191198433382e-06,
       "overall_max_abs": 2.1002953403126412e-05
     }
+  },
+  "fair_c_reaudit_m5max": {
+    "audit_date_utc": "2026-12-25",
+    "host_hardware": "Apple M5 Max (18 cores: 12P + 6E, arm64-apple-darwin27.3.0)",
+    "compiler": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+    "flags": "clang -O3 -mcpu=native -Wall -Wextra -Werror -DUSE_NEON (strict IEEE-754; zero -ffast-math; zero inline compute asm)",
+    "protocol": "Serial single-process interleaved (1 warmup + 5 reps), internal CNTVCT_EL0/CNTFRQ_EL0 compute ms",
+    "reps": 5,
+    "arm64_median_ms": 197.762,
+    "orig_c_simd_median_ms": 239.6477,
+    "fair_c_simd_median_ms": 197.9338,
+    "live_orig_ratio": 1.2118,
+    "live_fair_ratio": 1.0009,
+    "live_fair_wall_ratio": 1.0016,
+    "verdict": "RECLASSIFIED_PARITY",
+    "handicap_category": "FDIV_LATENCY_HIDING_AND_INTERLEAVING",
+    "root_cause": "Original ss_kalman_ll_4pt_neon (c_ref/oilhedge_ref.c) executed Group A serially (innovations -> delA -> blocking vdivq_f64(1/delA) -> blocking ln_2d_neon_normal vdivq_f64) then Group B serially, whereas scripts/build_asm.py (_ss4_t_loop) interleaves Group A+B, computes P numerators early, issues all four fdiv.2d (1/delA, 1/delB, tA, tB) and folds kf*LN2 ahead of the 4-maturity innovation block.",
+    "parity_fair_vs_arm64": {
+      "n_doubles": 42234,
+      "int_fields_exact": true,
+      "nan_mismatch": 0,
+      "ch_max_abs": 4.6150583354886976e-14,
+      "ewma_path_max_abs": 5.81756864903582e-14,
+      "ss_gll_max_abs": 1.513e-09,
+      "ss_ll_mle_abs": 2.939e-09,
+      "ss_theta_max_abs": 7.996e-06,
+      "max_abs_diff": 9.108864531981453e-06,
+      "max_rel_diff": 0.23967178212553622,
+      "note": "Max abs diff across 42,234 output floats is 9.11e-06 (2.3x tighter than orig_c_simd's 2.10e-05; 8D Nelder-Mead stopping sensitivity; single 0.24 max_rel occurs on a near-zero ~1e-5 component)."
+    },
+    "live_m4_verification": {
+      "host_cpu": "Apple M4",
+      "reps": 5,
+      "arm64_median_ms": 228.54,
+      "fair_c_simd_median_ms": 236.13,
+      "live_fair_ratio": 1.033
+    }
   }
 }

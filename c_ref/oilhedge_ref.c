@@ -203,28 +203,8 @@ static inline float64x2_t ln_2d_neon(float64x2_t x) {
     return vfmaq_f64(vaddq_f64(two_t, lo), kf, vdupq_n_f64(0.69314718055992954524));
 }
 
-/* Identical 8-term minimax ln for normal inputs >= 1.0 (Woodbury delta >= 1.0) */
-static inline float64x2_t ln_2d_neon_normal(float64x2_t x) {
-    uint64x2_t u1 = vreinterpretq_u64_f64(x);
-    int64x2_t diff = vreinterpretq_s64_u64(vsubq_u64(u1, vdupq_n_u64(0x3FE6A09E667F3BCDULL)));
-    int64x2_t k = vshrq_n_s64(diff, 52);
-    uint64x2_t m_bits = vsubq_u64(u1, vshlq_n_u64(vreinterpretq_u64_s64(k), 52));
-    float64x2_t m = vreinterpretq_f64_u64(m_bits);
-    float64x2_t one = vdupq_n_f64(1.0);
-    float64x2_t t = vdivq_f64(vsubq_f64(m, one), vaddq_f64(m, one));
-    float64x2_t t2 = vmulq_f64(t, t);
-    float64x2_t t4 = vmulq_f64(t2, t2);
-    float64x2_t t8 = vmulq_f64(t4, t4);
-    float64x2_t p01 = vfmaq_f64(vdupq_n_f64(3.33333333333333315e-01), t2, vdupq_n_f64(2.00000000000004396e-01));
-    float64x2_t p23 = vfmaq_f64(vdupq_n_f64(1.42857142854005609e-01), t2, vdupq_n_f64(1.11111111961110801e-01));
-    float64x2_t p45 = vfmaq_f64(vdupq_n_f64(9.09089779538095333e-02), t2, vdupq_n_f64(7.69312108217418272e-02));
-    float64x2_t p67 = vfmaq_f64(vdupq_n_f64(6.63435614466663104e-02), t2, vdupq_n_f64(6.54360851578949521e-02));
-    float64x2_t poly = vfmaq_f64(vfmaq_f64(p01, t4, p23), t8, vfmaq_f64(p45, t4, p67));
-    float64x2_t kf = vcvtq_f64_s64(k);
-    float64x2_t two_t = vaddq_f64(t, t);
-    float64x2_t lo = vfmaq_f64(vmulq_f64(two_t, vmulq_f64(t2, poly)), kf, vdupq_n_f64(1.5764446260080723474e-14));
-    return vfmaq_f64(vaddq_f64(two_t, lo), kf, vdupq_n_f64(0.69314718055992954524));
-}
+/* Fair 4-point Kalman kernel inlines domain-normal Estrin ln(del) directly with
+ * interleaved Group A+B upfront 4-fdiv scheduling inside ss_kalman_ll_4pt_neon. */
 
 static inline float64x2_t exp_2d_neon(float64x2_t x) {
     float64x2_t kf = vrndnq_f64(vmulq_f64(x, vdupq_n_f64(1.44269504088896338700)));
@@ -614,10 +594,15 @@ static double ss_kalman_ll_scalar(const double *y_mat, uint32_t T,
 }
 
 #ifdef USE_NEON
-/* 4-point (2 x float64x2_t) simultaneous NEON Woodbury Kalman Filter */
-static void ss_kalman_ll_4pt_neon(const double *y_mat, uint32_t T,
-                                  const double *mats, const double *th4,
-                                  double *ll_out) {
+/* 4-point (2 x float64x2_t) simultaneous NEON Woodbury Kalman Filter.
+ * Algorithm-matched with scripts/build_asm.py (_ss4_t_loop): interleaves Group A & B,
+ * computes P numerators early, issues all four vdivq_f64 (1/delA, 1/delB, tA, tB) and
+ * folds kf*LN2 BEFORE the maturity-by-maturity innovation block so divide latency
+ * overlaps FMAs with low register pressure. */
+static void ss_kalman_ll_4pt_neon(const double * restrict y_mat, uint32_t T,
+                                  const double * restrict mats,
+                                  const double * restrict th4,
+                                  double * restrict ll_out) {
     double g1_a[4], g12_a[4], w11_a[4], w12_a[4], w22_a[4], mudt_a[4];
     double b11_a[4], b12_a[4], b22_a[4], detB_a[4], tau_a[4], c0_a[4];
     double z_a[4][4], d_a[4][4], xi0_a[4];
@@ -684,79 +669,121 @@ static void ss_kalman_ll_4pt_neon(const double *y_mat, uint32_t T,
     float64x2_t p12A = vdupq_n_f64(0.0),  p12B = vdupq_n_f64(0.0);
     float64x2_t p22A = vdupq_n_f64(1.0),  p22B = vdupq_n_f64(1.0);
     float64x2_t accA = vdupq_n_f64(0.0),  accB = vdupq_n_f64(0.0);
-    float64x2_t one  = vdupq_n_f64(1.0);
-    float64x2_t two  = vdupq_n_f64(2.0);
+
+    const float64x2_t one    = vdupq_n_f64(1.0);
+    const float64x2_t b12A2  = vaddq_f64(b12A, b12A);
+    const float64x2_t b12B2  = vaddq_f64(b12B, b12B);
+    const uint64x2_t  sqrt_h = vdupq_n_u64(0x3FE6A09E667F3BCDULL);
+    const float64x2_t ln2_hi = vdupq_n_f64(0.69314718055992954524);
+    const float64x2_t ln2_lo = vdupq_n_f64(1.5764446260080723474e-14);
 
     for (uint32_t t = 0; t < T; ++t) {
-        const double *yt = y_mat + (size_t)t * 4;
-        float64x2_t y0 = vdupq_n_f64(yt[0]);
-        float64x2_t y1 = vdupq_n_f64(yt[1]);
-        float64x2_t y2 = vdupq_n_f64(yt[2]);
-        float64x2_t y3 = vdupq_n_f64(yt[3]);
-
-        /* Group A */
-        float64x2_t cpA = vmulq_f64(g1A, chiA);
-        float64x2_t xpA = vaddq_f64(xiA, muA);
-        float64x2_t q11A = vfmaq_f64(w11A, g12A, p11A);
-        float64x2_t q12A = vfmaq_f64(w12A, g1A, p12A);
-        float64x2_t q22A = vaddq_f64(p22A, w22A);
-
-        float64x2_t v0A = vfmsq_f64(vsubq_f64(vsubq_f64(y0, d0A), xpA), z0A, cpA);
-        float64x2_t v1A = vfmsq_f64(vsubq_f64(vsubq_f64(y1, d1A), xpA), z1A, cpA);
-        float64x2_t v2A = vfmsq_f64(vsubq_f64(vsubq_f64(y2, d2A), xpA), z2A, cpA);
-        float64x2_t v3A = vfmsq_f64(vsubq_f64(vsubq_f64(y3, d3A), xpA), z3A, cpA);
-
-        float64x2_t vvA = vfmaq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(v0A, v0A), v1A, v1A), v2A, v2A), v3A, v3A);
-        float64x2_t u1A = vmulq_f64(tauA, vfmaq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(z0A, v0A), z1A, v1A), z2A, v2A), z3A, v3A));
-        float64x2_t u2A = vmulq_f64(tauA, vaddq_f64(vaddq_f64(v0A, v1A), vaddq_f64(v2A, v3A)));
+        /* 1. Interleaved Group A & B predict, detQ, del, P numerators */
+        float64x2_t cpA  = vmulq_f64(g1A, chiA),        cpB  = vmulq_f64(g1B, chiB);
+        float64x2_t xpA  = vaddq_f64(xiA, muA),         xpB  = vaddq_f64(xiB, muB);
+        float64x2_t q11A = vfmaq_f64(w11A, g12A, p11A), q11B = vfmaq_f64(w11B, g12B, p11B);
+        float64x2_t q12A = vfmaq_f64(w12A, g1A, p12A),  q12B = vfmaq_f64(w12B, g1B, p12B);
+        float64x2_t q22A = vaddq_f64(p22A, w22A),       q22B = vaddq_f64(p22B, w22B);
 
         float64x2_t detQA = vfmsq_f64(vmulq_f64(q11A, q22A), q12A, q12A);
-        float64x2_t delA = vfmaq_f64(vfmaq_f64(vfmaq_f64(vfmaq_f64(one, b11A, q11A), vmulq_f64(two, b12A), q12A), b22A, q22A), dBA, detQA);
-        float64x2_t idA = vdivq_f64(one, delA);
+        float64x2_t detQB = vfmsq_f64(vmulq_f64(q11B, q22B), q12B, q12B);
 
-        p11A = vmulq_f64(vfmaq_f64(q11A, b22A, detQA), idA);
-        p12A = vmulq_f64(vfmsq_f64(q12A, b12A, detQA), idA);
-        p22A = vmulq_f64(vfmaq_f64(q22A, b11A, detQA), idA);
+        float64x2_t delA = vfmaq_f64(
+            vfmaq_f64(vfmaq_f64(vfmaq_f64(one, b11A, q11A), b12A2, q12A), b22A, q22A),
+            dBA, detQA);
+        float64x2_t delB = vfmaq_f64(
+            vfmaq_f64(vfmaq_f64(vfmaq_f64(one, b11B, q11B), b12B2, q12B), b22B, q22B),
+            dBB, detQB);
+
+        float64x2_t np11A = vfmaq_f64(q11A, b22A, detQA), np11B = vfmaq_f64(q11B, b22B, detQB);
+        float64x2_t np12A = vfmsq_f64(q12A, b12A, detQA), np12B = vfmsq_f64(q12B, b12B, detQB);
+        float64x2_t np22A = vfmaq_f64(q22A, b11A, detQA), np22B = vfmaq_f64(q22B, b11B, detQB);
+
+        /* Issue ALL FOUR vdivq_f64 (idA, idB, tA, tB) + fold kf*LN2 BEFORE innovations */
+        float64x2_t idA = vdivq_f64(one, delA), idB = vdivq_f64(one, delB);
+
+        uint64x2_t  uA  = vreinterpretq_u64_f64(delA), uB = vreinterpretq_u64_f64(delB);
+        int64x2_t   kA  = vshrq_n_s64(vreinterpretq_s64_u64(vsubq_u64(uA, sqrt_h)), 52);
+        int64x2_t   kB  = vshrq_n_s64(vreinterpretq_s64_u64(vsubq_u64(uB, sqrt_h)), 52);
+        float64x2_t mA  = vreinterpretq_f64_u64(vsubq_u64(uA, vshlq_n_u64(vreinterpretq_u64_s64(kA), 52)));
+        float64x2_t mB  = vreinterpretq_f64_u64(vsubq_u64(uB, vshlq_n_u64(vreinterpretq_u64_s64(kB), 52)));
+        float64x2_t kfA = vcvtq_f64_s64(kA), kfB = vcvtq_f64_s64(kB);
+        float64x2_t tA  = vdivq_f64(vsubq_f64(mA, one), vaddq_f64(mA, one));
+        float64x2_t tB  = vdivq_f64(vsubq_f64(mB, one), vaddq_f64(mB, one));
+
+        accA = vfmaq_f64(vfmaq_f64(accA, kfA, ln2_hi), kfA, ln2_lo);
+        accB = vfmaq_f64(vfmaq_f64(accB, kfB, ln2_hi), kfB, ln2_lo);
+
+        /* 2. Maturity-by-maturity accumulation (only 2 temp regs vA/vB) while 4 fdivs run */
+        const double *yt = y_mat + (size_t)t * 4;
+        float64x2_t y01 = vld1q_f64(yt), y23 = vld1q_f64(yt + 2);
+
+        float64x2_t ym  = vdupq_laneq_f64(y01, 0);
+        float64x2_t vA  = vfmsq_f64(vsubq_f64(vsubq_f64(ym, d0A), xpA), z0A, cpA);
+        float64x2_t vB  = vfmsq_f64(vsubq_f64(vsubq_f64(ym, d0B), xpB), z0B, cpB);
+        float64x2_t vvA = vmulq_f64(vA, vA),  vvB = vmulq_f64(vB, vB);
+        float64x2_t szA = vmulq_f64(z0A, vA), szB = vmulq_f64(z0B, vB);
+        float64x2_t svA = vA,                 svB = vB;
+
+        ym  = vdupq_laneq_f64(y01, 1);
+        vA  = vfmsq_f64(vsubq_f64(vsubq_f64(ym, d1A), xpA), z1A, cpA);
+        vB  = vfmsq_f64(vsubq_f64(vsubq_f64(ym, d1B), xpB), z1B, cpB);
+        vvA = vfmaq_f64(vvA, vA, vA);         vvB = vfmaq_f64(vvB, vB, vB);
+        szA = vfmaq_f64(szA, z1A, vA);        szB = vfmaq_f64(szB, z1B, vB);
+        svA = vaddq_f64(svA, vA);             svB = vaddq_f64(svB, vB);
+
+        ym  = vdupq_laneq_f64(y23, 0);
+        vA  = vfmsq_f64(vsubq_f64(vsubq_f64(ym, d2A), xpA), z2A, cpA);
+        vB  = vfmsq_f64(vsubq_f64(vsubq_f64(ym, d2B), xpB), z2B, cpB);
+        vvA = vfmaq_f64(vvA, vA, vA);         vvB = vfmaq_f64(vvB, vB, vB);
+        szA = vfmaq_f64(szA, z2A, vA);        szB = vfmaq_f64(szB, z2B, vB);
+        svA = vaddq_f64(svA, vA);             svB = vaddq_f64(svB, vB);
+
+        ym  = vdupq_laneq_f64(y23, 1);
+        vA  = vfmsq_f64(vsubq_f64(vsubq_f64(ym, d3A), xpA), z3A, cpA);
+        vB  = vfmsq_f64(vsubq_f64(vsubq_f64(ym, d3B), xpB), z3B, cpB);
+        vvA = vfmaq_f64(vvA, vA, vA);         vvB = vfmaq_f64(vvB, vB, vB);
+        szA = vfmaq_f64(szA, z3A, vA);        szB = vfmaq_f64(szB, z3B, vB);
+        svA = vaddq_f64(svA, vA);             svB = vaddq_f64(svB, vB);
+
+        /* 3. Finalize P, state update, quad, and 8-term Estrin ln(m) */
+        p11A = vmulq_f64(np11A, idA);         p11B = vmulq_f64(np11B, idB);
+        p12A = vmulq_f64(np12A, idA);         p12B = vmulq_f64(np12B, idB);
+        p22A = vmulq_f64(np22A, idA);         p22B = vmulq_f64(np22B, idB);
+
+        float64x2_t u1A  = vmulq_f64(tauA, szA), u1B  = vmulq_f64(tauB, szB);
+        float64x2_t u2A  = vmulq_f64(tauA, svA), u2B  = vmulq_f64(tauB, svB);
+        float64x2_t tvvA = vmulq_f64(tauA, vvA), tvvB = vmulq_f64(tauB, vvB);
 
         float64x2_t dcA = vfmaq_f64(vmulq_f64(p11A, u1A), p12A, u2A);
-        float64x2_t dxA = vfmaq_f64(vmulq_f64(p12A, u1A), p22A, u2A);
-        chiA = vaddq_f64(cpA, dcA);
-        xiA  = vaddq_f64(xpA, dxA);
-
-        float64x2_t quadA = vfmsq_f64(vfmsq_f64(vmulq_f64(tauA, vvA), u1A, dcA), u2A, dxA);
-        accA = vaddq_f64(accA, vaddq_f64(ln_2d_neon_normal(delA), quadA));
-
-        /* Group B */
-        float64x2_t cpB = vmulq_f64(g1B, chiB);
-        float64x2_t xpB = vaddq_f64(xiB, muB);
-        float64x2_t q11B = vfmaq_f64(w11B, g12B, p11B);
-        float64x2_t q12B = vfmaq_f64(w12B, g1B, p12B);
-        float64x2_t q22B = vaddq_f64(p22B, w22B);
-
-        float64x2_t v0B = vfmsq_f64(vsubq_f64(vsubq_f64(y0, d0B), xpB), z0B, cpB);
-        float64x2_t v1B = vfmsq_f64(vsubq_f64(vsubq_f64(y1, d1B), xpB), z1B, cpB);
-        float64x2_t v2B = vfmsq_f64(vsubq_f64(vsubq_f64(y2, d2B), xpB), z2B, cpB);
-        float64x2_t v3B = vfmsq_f64(vsubq_f64(vsubq_f64(y3, d3B), xpB), z3B, cpB);
-
-        float64x2_t vvB = vfmaq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(v0B, v0B), v1B, v1B), v2B, v2B), v3B, v3B);
-        float64x2_t u1B = vmulq_f64(tauB, vfmaq_f64(vfmaq_f64(vfmaq_f64(vmulq_f64(z0B, v0B), z1B, v1B), z2B, v2B), z3B, v3B));
-        float64x2_t u2B = vmulq_f64(tauB, vaddq_f64(vaddq_f64(v0B, v1B), vaddq_f64(v2B, v3B)));
-
-        float64x2_t detQB = vfmsq_f64(vmulq_f64(q11B, q22B), q12B, q12B);
-        float64x2_t delB = vfmaq_f64(vfmaq_f64(vfmaq_f64(vfmaq_f64(one, b11B, q11B), vmulq_f64(two, b12B), q12B), b22B, q22B), dBB, detQB);
-        float64x2_t idB = vdivq_f64(one, delB);
-
-        p11B = vmulq_f64(vfmaq_f64(q11B, b22B, detQB), idB);
-        p12B = vmulq_f64(vfmsq_f64(q12B, b12B, detQB), idB);
-        p22B = vmulq_f64(vfmaq_f64(q22B, b11B, detQB), idB);
-
         float64x2_t dcB = vfmaq_f64(vmulq_f64(p11B, u1B), p12B, u2B);
+        float64x2_t dxA = vfmaq_f64(vmulq_f64(p12A, u1A), p22A, u2A);
         float64x2_t dxB = vfmaq_f64(vmulq_f64(p12B, u1B), p22B, u2B);
-        chiB = vaddq_f64(cpB, dcB);
-        xiB  = vaddq_f64(xpB, dxB);
 
-        float64x2_t quadB = vfmsq_f64(vfmsq_f64(vmulq_f64(tauB, vvB), u1B, dcB), u2B, dxB);
-        accB = vaddq_f64(accB, vaddq_f64(ln_2d_neon_normal(delB), quadB));
+        chiA = vaddq_f64(cpA, dcA);           chiB = vaddq_f64(cpB, dcB);
+        xiA  = vaddq_f64(xpA, dxA);           xiB  = vaddq_f64(xpB, dxB);
+
+        float64x2_t quadA = vfmsq_f64(vfmsq_f64(tvvA, u1A, dcA), u2A, dxA);
+        float64x2_t quadB = vfmsq_f64(vfmsq_f64(tvvB, u1B, dcB), u2B, dxB);
+
+        float64x2_t t2A    = vmulq_f64(tA, tA),   t2B    = vmulq_f64(tB, tB);
+        float64x2_t t4A    = vmulq_f64(t2A, t2A), t4B    = vmulq_f64(t2B, t2B);
+        float64x2_t t8A    = vmulq_f64(t4A, t4A), t8B    = vmulq_f64(t4B, t4B);
+        float64x2_t two_tA = vaddq_f64(tA, tA),   two_tB = vaddq_f64(tB, tB);
+
+        float64x2_t p01A = vfmaq_f64(vdupq_n_f64(3.33333333333333315e-01), t2A, vdupq_n_f64(2.00000000000004396e-01));
+        float64x2_t p01B = vfmaq_f64(vdupq_n_f64(3.33333333333333315e-01), t2B, vdupq_n_f64(2.00000000000004396e-01));
+        float64x2_t p23A = vfmaq_f64(vdupq_n_f64(1.42857142854005609e-01), t2A, vdupq_n_f64(1.11111111961110801e-01));
+        float64x2_t p23B = vfmaq_f64(vdupq_n_f64(1.42857142854005609e-01), t2B, vdupq_n_f64(1.11111111961110801e-01));
+        float64x2_t p45A = vfmaq_f64(vdupq_n_f64(9.09089779538095333e-02), t2A, vdupq_n_f64(7.69312108217418272e-02));
+        float64x2_t p45B = vfmaq_f64(vdupq_n_f64(9.09089779538095333e-02), t2B, vdupq_n_f64(7.69312108217418272e-02));
+        float64x2_t p67A = vfmaq_f64(vdupq_n_f64(6.63435614466663104e-02), t2A, vdupq_n_f64(6.54360851578949521e-02));
+        float64x2_t p67B = vfmaq_f64(vdupq_n_f64(6.63435614466663104e-02), t2B, vdupq_n_f64(6.54360851578949521e-02));
+        float64x2_t polyA = vfmaq_f64(vfmaq_f64(p01A, t4A, p23A), t8A, vfmaq_f64(p45A, t4A, p67A));
+        float64x2_t polyB = vfmaq_f64(vfmaq_f64(p01B, t4B, p23B), t8B, vfmaq_f64(p45B, t4B, p67B));
+
+        accA = vfmaq_f64(vaddq_f64(vaddq_f64(accA, quadA), two_tA), vmulq_f64(two_tA, t2A), polyA);
+        accB = vfmaq_f64(vaddq_f64(vaddq_f64(accB, quadB), two_tB), vmulq_f64(two_tB, t2B), polyB);
     }
     float64x2_t vT = vdupq_n_f64((double)T);
     float64x2_t nhalf = vdupq_n_f64(-0.5);

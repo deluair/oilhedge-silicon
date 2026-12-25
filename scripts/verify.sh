@@ -96,7 +96,7 @@ with tempfile.TemporaryDirectory() as td:
 print("OK: dist/oilhedge_arm64 reproduces byte-for-byte deterministically (inline SHA-256 LC_CODE_SIGNATURE)")
 PY
 
-# C baselines vary by host Clang/SDK version; verify executable & log hashes without brittle host-SDK failure
+# C baselines vary by host Clang/SDK version; verify executable, -mcpu=native warning-free compile, & log hashes
 for cbin in dist/oilhedge_c dist/oilhedge_c_simd; do
     if [ ! -x "$cbin" ]; then
         echo "FAIL: missing or non-executable C baseline $cbin" >&2
@@ -105,6 +105,11 @@ for cbin in dist/oilhedge_c dist/oilhedge_c_simd; do
     CSHA="$(shasum -a 256 "$cbin" | awk '{print $1}')"
     echo "OK: $cbin executable (host Clang sha256=$CSHA)"
 done
+TMP_CC_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_CC_DIR"' EXIT
+clang -O3 -mcpu=native -Wall -Wextra -Werror -fno-tree-vectorize -fno-slp-vectorize c_ref/oilhedge_ref.c -lm -o "$TMP_CC_DIR/oilhedge_c"
+clang -O3 -mcpu=native -Wall -Wextra -Werror -DUSE_NEON c_ref/oilhedge_ref.c -lm -o "$TMP_CC_DIR/oilhedge_c_simd"
+echo "OK: c_ref/oilhedge_ref.c compiles cleanly with -O3 -mcpu=native -Wall -Wextra -Werror (scalar + NEON-SIMD)"
 
 echo "=== [5/7] Standalone ARM64+NEON Mach-O & Operand-Aware Disassembly Gate ==="
 ARM_SZ="$(stat -f%z dist/oilhedge_arm64)"
@@ -164,10 +169,21 @@ assert emp["regimes"]["pre_2020"]["schwartz_smith"]["ll_mle"] > 66224.0
 assert emp["regimes"]["post_2020_futures"]["schwartz_smith"]["ll_mle"] >= 15520.0
 assert ulp["binaries"]["oilhedge_arm64"]["ln_max_ulp"] < 2.2
 assert ulp["binaries"]["oilhedge_arm64"]["exp_max_ulp_full_range"] < 2.2
-print("OK: all JSON receipts satisfy convergence, parity, causal zero-look-ahead, domain, and ULP bounds")
+fc = bench["fair_c_reaudit_m5max"]
+assert fc["verdict"] == "RECLASSIFIED_PARITY"
+assert fc["live_fair_ratio"] <= 1.05
+assert fc["parity_fair_vs_arm64"]["nan_mismatch"] == 0
+assert fc["parity_fair_vs_arm64"]["max_abs_diff"] < 1e-5
+print("OK: all JSON receipts satisfy convergence, parity, causal zero-look-ahead, fair-C re-audit, domain, and ULP bounds")
 PY
 
 echo "=== [7/7] Live Pytest Suite (All Exit Codes, FIFO, Stress N=300/B=8192, Causal, Math Probe, Parity, Manifest) ==="
-pytest -v tests/test_oilhedge.py
+if command -v pytest >/dev/null 2>&1; then
+    pytest -v tests/test_oilhedge.py
+elif command -v uv >/dev/null 2>&1; then
+    uv run --with pytest --with numpy --with mpmath pytest -v tests/test_oilhedge.py
+else
+    python3 -m pytest -v tests/test_oilhedge.py
+fi
 
 echo "=== ALL VERIFICATION GATES PASSED ==="

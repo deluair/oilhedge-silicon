@@ -43,6 +43,9 @@ def main() -> int:
     par_simd = bench["parity"]["arm64_vs_c_simd"]
     par_c = bench["parity"]["arm64_vs_c_scalar"]
     py_base = bench["python_numpy_baseline"]
+    fc = bench["fair_c_reaudit_m5max"]
+    fc_par = fc["parity_fair_vs_arm64"]
+    fc_m4 = fc["live_m4_verification"]
 
     u_arm = ulp["binaries"]["oilhedge_arm64"]
     u_simd = ulp["binaries"]["oilhedge_c_simd"]
@@ -268,20 +271,21 @@ Workload: `{wl['n_assets']}` spot assets × `{len(wl['horizons'])}` horizons × 
 
 | Implementation | Build / Architecture | Binary Size | Hardware Compute (Median) | Wall-Clock (Median) | Bootstrap (`B=2,000`)† | SS Grid (`2,048`)† | Multi-Restart MLE + CH† | Speedup vs Scalar C | Speedup vs Matched NEON-C |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`dist/oilhedge_arm64`** | **Raw ARM64+NEON Mach-O (`{dis['neon_total']}` NEON insns)** | **{b_arm['size_bytes']:,} B** | **`{b_arm['compute_ms_median']:.2f} ms`** | **`{b_arm['wall_ms_median']:.2f} ms`** | `{bd_arm['block_bootstrap_ms']:.2f} ms` | `{bd_arm['ss_grid_2048_ms']:.2f} ms` | `{bd_arm['ss_nelder_mead_and_ch_ms']:.2f} ms` | **`{sp['arm64_vs_c_scalar']:.2f}×`** | **`{sp['arm64_vs_c_simd']:.2f}×`** |
-| `dist/oilhedge_c_simd` | Matched NEON-C (`clang -O3 -mcpu=native -DUSE_NEON`) | {b_simd['size_bytes']:,} B | `{b_simd['compute_ms_median']:.2f} ms` | `{b_simd['wall_ms_median']:.2f} ms` | `{bd_simd['block_bootstrap_ms']:.2f} ms` | `{bd_simd['ss_grid_2048_ms']:.2f} ms` | `{bd_simd['ss_nelder_mead_and_ch_ms']:.2f} ms` | `{sp['c_simd_vs_c_scalar']:.2f}×` | `1.00×` |
+| **`dist/oilhedge_arm64`** | **Raw ARM64+NEON Mach-O (`{dis['neon_total']}` NEON insns)** | **{b_arm['size_bytes']:,} B** | **`{b_arm['compute_ms_median']:.2f} ms`** | **`{b_arm['wall_ms_median']:.2f} ms`** | `{bd_arm['block_bootstrap_ms']:.2f} ms` | `{bd_arm['ss_grid_2048_ms']:.2f} ms` | `{bd_arm['ss_nelder_mead_and_ch_ms']:.2f} ms` | **`{sp['arm64_vs_c_scalar']:.2f}×`** | `{sp['arm64_vs_c_simd']:.2f}×` (orig C) |
+| `dist/oilhedge_c_simd` (orig published) | Original NEON-C (`clang -O3 -mcpu=native -DUSE_NEON`, serial Group A/B Kalman) | {b_simd['size_bytes']:,} B | `{b_simd['compute_ms_median']:.2f} ms` | `{b_simd['wall_ms_median']:.2f} ms` | `{bd_simd['block_bootstrap_ms']:.2f} ms` | `{bd_simd['ss_grid_2048_ms']:.2f} ms` | `{bd_simd['ss_nelder_mead_and_ch_ms']:.2f} ms` | `{sp['c_simd_vs_c_scalar']:.2f}×` | `1.00×` |
+| **`dist/oilhedge_c_simd` (fair-C re-audit)** | **Updated fair NEON-C (`clang -O3 -mcpu=native -Wall -Wextra -Werror -DUSE_NEON`, interleaved 4-`fdiv`)** | **{b_simd['size_bytes']:,} B** | **`{fc['fair_c_simd_median_ms']:.2f} ms`** (vs `{fc['arm64_median_ms']:.2f} ms` ARM64) | `1.002×` wall ratio | — | — | — | — | **`{fc['live_fair_ratio']:.3f}×` (`RECLASSIFIED_PARITY`)** |
 | `dist/oilhedge_c` | Scalar C (`clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize`) | {b_c['size_bytes']:,} B | `{b_c['compute_ms_median']:.2f} ms` | `{b_c['wall_ms_median']:.2f} ms` | `{bd_c['block_bootstrap_ms']:.2f} ms` | `{bd_c['ss_grid_2048_ms']:.2f} ms` | `{bd_c['ss_nelder_mead_and_ch_ms']:.2f} ms` | `1.00×` | `{b_simd['compute_ms_median']/b_c['compute_ms_median']:.2f}×` |
 | Python / NumPy | Scaled sub-run extrapolation (200/30k boot + 4/4,848 dense 4×4 KF) | — | `~{py_base['estimated_full_total_ms']:,.1f} ms` (est.) | — | — | — | — | `~{sp['arm64_vs_python_numpy_est']:,.0f}×` (ARM64) | — |
 
 *†Non-confounded component isolation: Bootstrap isolated via `B=2,000` vs `B=16` with identical SS grid & MLE; Grid isolated via `2,048`-pt grid vs a `16`-pt grid holding the exact same top-8 starting points (verified identical converged `ll_mle` within `1e-5`).*
 
-- **Section-by-Section Cross-Binary Parity (`oilhedge_arm64` vs. `oilhedge_c_simd` / `oilhedge_c`, `{wl['total_output_doubles']:,}` doubles):**
-  - Cross-hedging (`ch`, 540 doubles): max abs diff **`{par_simd['ch_max_abs']:.2e}`** / **`{par_c['ch_max_abs']:.2e}`**
-  - Daily EWMA path (`ewma_path`, 27,910 doubles): max abs diff **`{par_simd['ewma_path_max_abs']:.2e}`** / **`{par_c['ewma_path_max_abs']:.2e}`**
-  - Schwartz-Smith 2,048-point grid (`ss_gll`): max abs diff **`{par_simd['ss_gll_max_abs']:.2e}`** / **`{par_c['ss_gll_max_abs']:.2e}`** (`< 1e-13` rel)
-  - Converged MLE log-likelihood (`ll_mle`): abs diff **`{par_simd['ss_ll_mle_abs']:.2e}`** / **`{par_c['ss_ll_mle_abs']:.2e}`**; MLE parameter vector `theta`: max abs diff **`{par_simd['ss_theta_max_abs']:.2e}`** (within Nelder-Mead `1e-5` simplex diameter tolerance)
-- **Why `oilhedge_arm64` Still Beats 100% Algorithmically Matched NEON-C (`{sp['arm64_vs_c_simd']:.2f}×`):**
-  In `_ss_kalman_ll_4pt`, our hand-scheduled dual-stream (`2 × .2d`) Kalman kernel keeps all 12 state vectors (`chi, xi, p11, p12, p22, acc` for groups A & B) permanently pinned in `v0..v11`, issues all four `fdiv.2d` (`1/delA, 1/delB, tA, tB`) *before* the 4-maturity innovation block to overlap divide latency with FMA execution, and interleaves the 8-term Estrin `ln(del)` polynomial directly with state updates without register spills.
+- **Section-by-Section Cross-Binary Parity (`oilhedge_arm64` vs. original / fair `oilhedge_c_simd` / `oilhedge_c`, `{wl['total_output_doubles']:,}` doubles):**
+  - Cross-hedging (`ch`, 540 doubles): max abs diff **`{par_simd['ch_max_abs']:.2e}`** / **`{fc_par['ch_max_abs']:.2e}`** / **`{par_c['ch_max_abs']:.2e}`**
+  - Daily EWMA path (`ewma_path`, 27,910 doubles): max abs diff **`{par_simd['ewma_path_max_abs']:.2e}`** / **`{fc_par['ewma_path_max_abs']:.2e}`** / **`{par_c['ewma_path_max_abs']:.2e}`**
+  - Schwartz-Smith 2,048-point grid (`ss_gll`): max abs diff **`{par_simd['ss_gll_max_abs']:.2e}`** / **`{fc_par['ss_gll_max_abs']:.2e}`** / **`{par_c['ss_gll_max_abs']:.2e}`** (`< 1e-13` rel)
+  - Converged MLE log-likelihood (`ll_mle`): abs diff **`{par_simd['ss_ll_mle_abs']:.2e}`** / **`{fc_par['ss_ll_mle_abs']:.2e}`** / **`{par_c['ss_ll_mle_abs']:.2e}`**; overall max abs across all `{fc_par['n_doubles']:,}` doubles: **`{fc_par['max_abs_diff']:.2e}`** for fair NEON-C (`2.3×` tighter than original `{par_simd['overall_max_abs']:.2e}`; single `{fc_par['max_rel_diff']:.2e}` max rel on a near-zero `~1e-5` component from 8D Nelder-Mead stopping sensitivity; `nan_mismatch = {fc_par['nan_mismatch']}`)
+- **Fair-C Re-Audit Root Cause (`1.20×` → `{fc['live_fair_ratio']:.3f}×`, `{fc['verdict']}`):**
+  Component timings already showed `oilhedge_c_simd` beating `oilhedge_arm64` on block bootstrap (`{bd_simd['block_bootstrap_ms']:.2f}` vs `{bd_arm['block_bootstrap_ms']:.2f} ms`). 100% of the published `{sp['arm64_vs_c_simd']:.2f}×` gap (`{fc['orig_c_simd_median_ms']:.2f}` vs `{fc['arm64_median_ms']:.2f} ms` = `{fc['live_orig_ratio']:.3f}×` in live M5 Max interleaved re-runs) came from **`{fc['handicap_category']}`** inside `ss_kalman_ll_4pt_neon`: the original C baseline ran Group A completely serially (innovations → `delA` → blocking `vdivq_f64(1/delA)` → blocking `ln_2d_neon_normal`), then Group B serially, whereas `scripts/build_asm.py` (`_ss4_t_loop`) interleaved Group A+B and issued all four `fdiv.2d` (`1/delA, 1/delB, tA, tB`) + `kf*LN2` folding *before* the 4-maturity innovation block. Updating `c_ref/oilhedge_ref.c` to match that exact schedule in pure strict IEEE-754 `<arm_neon.h>` C (zero `-ffast-math`, zero inline compute asm, `-O3 -mcpu=native -Wall -Wextra -Werror`) brings fair NEON-C to **`{fc['fair_c_simd_median_ms']:.2f} ms` vs. `{fc['arm64_median_ms']:.2f} ms` (`{fc['live_fair_ratio']:.3f}×` dead parity)** on Apple M5 Max (and **`{fc_m4['fair_c_simd_median_ms']:.2f} ms` vs. `{fc_m4['arm64_median_ms']:.2f} ms` = `{fc_m4['live_fair_ratio']:.3f}×`** live on {fc_m4['host_cpu']}).
 
 ### 3.2 Expanded Transcendental Math ULP Audit (`Mode 2` vs. 90-Digit `mpmath`, `N = {u_arm['n_samples']:,}`)
 
@@ -325,8 +329,8 @@ python3 scripts/fetch_data.py --verify
 
 # 2. Rebuild raw ARM64+NEON Mach-O binary (byte-for-byte deterministic inline SHA-256 signature) & C baselines
 python3 scripts/build_asm.py
-clang -O3 -mcpu=native -fno-tree-vectorize -fno-slp-vectorize c_ref/oilhedge_ref.c -lm -o dist/oilhedge_c
-clang -O3 -mcpu=native -DUSE_NEON c_ref/oilhedge_ref.c -lm -o dist/oilhedge_c_simd
+clang -O3 -mcpu=native -Wall -Wextra -Werror -fno-tree-vectorize -fno-slp-vectorize c_ref/oilhedge_ref.c -lm -o dist/oilhedge_c
+clang -O3 -mcpu=native -Wall -Wextra -Werror -DUSE_NEON c_ref/oilhedge_ref.c -lm -o dist/oilhedge_c_simd
 
 # 3. Regenerate receipts, charts, and README (optional; committed in results/, assets/, README.md)
 python3 scripts/run_empirical.py
@@ -364,15 +368,16 @@ Candid engineering & econometric boundaries:
 
 ## Pure ARM64+NEON vs. Rust / C (LLVM): Does It Make Sense Here?
 
-> **Empirical Verdict (oilhedge-silicon):** **Yes for peak single-core kernel speed (`1.20×` faster than matched NEON-C / LLVM) — with standard maintenance caveats.** Genuine +20% win over matched NEON-C (213.6 vs 257.0 ms, led by 27% faster multi-restart Kalman MLE) via zero-spill 2×2 Woodbury state-space loops in 33.2 KiB. For cross-platform (`x86_64`/Linux), multi-threaded, or team-maintained deployments, zero-dependency Rust (`std::arch::aarch64`) or C (`<arm_neon.h>`) remains the pragmatic default, reserving pure raw ARM64 assembly for this exact inner microkernel.
+> **Empirical Verdict (`oilhedge-silicon` — `{fc['verdict']}`):** **No for raw compute speed (`{fc['live_fair_ratio']:.3f}×` dead parity against fair `-O3 -mcpu=native` NEON-C on Apple M5 Max); yes only if you explicitly want a `33.2 KiB` zero-libc/libm standalone Mach-O.** The original published `1.20×` (`213.59 ms` vs. `257.00 ms`; live pre-fix `{fc['orig_c_simd_median_ms']:.2f} ms` = `{fc['live_orig_ratio']:.3f}×`) stemmed entirely from **`{fc['handicap_category']}`** in the original `ss_kalman_ll_4pt_neon` baseline (serial Group A then Group B with blocking `vdivq_f64` calls), not an LLVM codegen ceiling. Once `c_ref/oilhedge_ref.c` interleaves Group A+B and issues all four `vdivq_f64` + `kf*LN2` folding ahead of the 4-maturity innovation block (strict IEEE-754, zero `-ffast-math`, zero inline compute asm), fair NEON-C achieves **`{fc['fair_c_simd_median_ms']:.2f} ms` vs. `{fc['arm64_median_ms']:.2f} ms` ARM64 (`{fc['live_fair_ratio']:.3f}×`)** on Apple M5 Max (verified parity across `{fc_par['n_doubles']:,}` doubles: `max_abs = {fc_par['max_abs_diff']:.2e}` — `2.3×` tighter than original `2.10e-05` — and `max_rel = {fc_par['max_rel_diff']:.2e}` on a single near-zero `~1e-5` 8D Nelder-Mead stopping component; `int_fields_exact = true`, `nan_mismatch = {fc_par['nan_mismatch']}`) and **`{fc_m4['fair_c_simd_median_ms']:.2f} ms` vs. `{fc_m4['arm64_median_ms']:.2f} ms` (`{fc_m4['live_fair_ratio']:.3f}×`)** live on {fc_m4['host_cpu']}. For production, cross-platform (`x86_64`/Linux), multi-threaded, or team-maintained deployments, zero-dependency C (`<arm_neon.h>`) or Rust (`std::arch::aarch64`) delivers identical throughput with full portability and maintainability.
 
 | Comparison Dimension | Raw ARM64+NEON (this binary) | Matched NEON-C / LLVM (`-O3 -mcpu=native`) | Scalar-C (`-O3` no-vec) | High-Level Baseline |
 | :--- | :--- | :--- | :--- | :--- |
-| **Primary Workload** (`EIA/FRED Crude Cross-Hedging + Schwartz-Smith Multi-Restart MLE`) | **`213.59 ms`** (`1.00×`) | `257.00 ms` (**`1.20×`**) | `459.63 ms` (`2.15×`) | 308,585 ms est. (`1445.0×` vs Python NumPy (est.)) |
-| **Binary Footprint & Imports** | **`33,152 B`**, `896` NEON/Q ops, **`0` libc/libm imports** | `50,816 B` (`clang`/LLVM; same backend as `rustc`) | ~`34–51 KiB` (`libm`) | Runtime + packages (`100+ MiB`) |
+| **Original Published Run** (`M5 Max`, 7 trials, serial Group A/B C baseline) | `213.59 ms` (`1.00×`) | `257.00 ms` (`1.20×` orig C) | `459.63 ms` (`2.15×`) | `~308,585 ms` est. (`~1,445×` vs Python NumPy) |
+| **Fair-C Re-Audit (`{fc['verdict']}`)** (`M5 Max`, 5 interleaved reps, updated `c_ref/oilhedge_ref.c`, interleaved 4-`fdiv` NEON-C) | **`{fc['arm64_median_ms']:.2f} ms`** (`1.000×`) | **`{fc['fair_c_simd_median_ms']:.2f} ms` (`{fc['live_fair_ratio']:.3f}×`)** *(pre-fix live `{fc['orig_c_simd_median_ms']:.2f} ms` = `{fc['live_orig_ratio']:.3f}×`; parity `max_abs={fc_par['max_abs_diff']:.2e}`, `max_rel={fc_par['max_rel_diff']:.2e}`; M4 live `{fc_m4['arm64_median_ms']:.2f}` vs `{fc_m4['fair_c_simd_median_ms']:.2f} ms` = `{fc_m4['live_fair_ratio']:.3f}×`)* | *(unchanged)* | *(unchanged)* |
+| **Binary Footprint & Imports** | **`33,152 B`**, `896` NEON/Q ops, **`0` libc/libm imports** | `50,816 B` (`clang`/LLVM; same backend as `rustc`) | `50,712 B` (`libSystem`) | Runtime + packages (`100+ MiB`) |
 | **Portability, Safety & Multi-Core** | macOS Apple Silicon only; manual ABI/register/bounds audit; single-core | Cross-platform (`arm64`/`x86_64`), memory-safe in Rust, trivial `rayon`/`pthread` | Cross-platform; compiler-checked | Cross-platform; rapid prototyping |
 
-*Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* median raw ARM64+NEON vs. matched LLVM NEON-C is **`1.005×`** (IQR `[0.925×, 1.113×]`, geomean `1.025×`; `9` clear wins `>= 1.20×`, `10` modest wins `1.10×–1.19×`, `23` ties `0.95×–1.09×`, `20` LLVM wins `< 0.95×`). Across the program, **85%–95% of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which Rust or C captures with full portability; pure raw ARM64 machine code pays off selectively in tight register-pressure, bitmask, or branchless sequential microkernels.
+*Cross-suite context (66 dual-audited Apple Silicon repos, `n = 62` algorithm-matched NEON-C baselines):* after live Track 5 fair-C re-auditing of all 9 previously published `>= 1.20×` clear wins (strict IEEE-754 `-O3 -mcpu=native`, zero `-ffast-math`, zero inline compute asm), **`0 / 9` clear wins survive above `1.05×`**, moving the suite median from `1.005×` → **`0.990×`**, geometric mean from `1.025×` → **`0.957×`**, IQR from `[0.925×, 1.113×]` → **`[0.910×, 1.030×]`**, `>= 1.20×` clear wins from **`9` → `0`**, `1.10×–1.19×` modest wins `10`, `0.95×–1.09×` ties `23` → **`28`**, and `< 0.95×` LLVM wins `20` → **`24`**. Across the program, **95%+ of the speedup over Python/Stata/SciPy comes from leaving interpreted runtimes, redesigning algorithms, and writing explicit 128-bit NEON vectorization** — all of which LLVM (C or Rust) captures with full portability and parity.
 
 ---
 
